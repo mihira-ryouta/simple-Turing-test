@@ -29,6 +29,15 @@ os.environ["GAME_DB_PATH"] = "test_game.db"  # 本物のDBを汚さない
 if os.path.exists("test_game.db"):
     os.remove("test_game.db")
 
+# テスト用のNG辞書 (本番の ng_words.txt は使わない)
+import tempfile  # noqa: E402
+_ng_tmp = tempfile.NamedTemporaryFile(
+    "w", suffix=".txt", delete=False, encoding="utf-8")
+_ng_tmp.write("テスト用\n=== [word] ===\nばか\n\n=== [sentence] ===\nしね.{0,4}(よ|や)\n")
+_ng_tmp.close()
+os.environ["NG_WORDS_FILE"] = _ng_tmp.name
+os.environ.pop("GEMINI_API_KEY", None)  # 必ずダミー応答 (no_api_key) で走らせる
+
 import app as app_module  # noqa: E402
 import database as db     # noqa: E402
 
@@ -445,6 +454,12 @@ for r in range(1, total_rounds + 1):
     for n, c in chats.items():
         if r == 1 and n == "host":
             c.emit("chat_draft", {"text": "書きかけの文"})  # 投稿せずに締切を迎える
+        elif r == 2 and n == "a":
+            # NGの下書きを2回書いてから普通に投稿 → 締切時に最後の1件だけ ng_draft で残る
+            c.emit("chat_draft", {"text": "ば か"})
+            c.emit("chat_draft", {"text": "バカだよ"})
+            time.sleep(0.1)
+            c.emit("chat_post", {"text": f"{n}の投稿{r}", "compose_time_ms": 5000})
         else:
             c.emit("chat_post", {"text": f"{n}の投稿{r}" + "あ" * 50,
                                  "compose_time_ms": 5000})
@@ -494,7 +509,190 @@ check("投稿20件 (うち下書き自動投稿1)",
       and kinds.count("post_auto") == 1)
 check("投稿はお題に reply_to で紐づく",
       all(m["reply_to"] is not None for m in cm if m["kind"].startswith("post")))
+ngd = db_rows("SELECT * FROM blocked_inputs WHERE game_id=? AND reason='ng_draft'",
+              (gid,))
+check("NG下書きは1人1ラウンド最後の1件だけ記録",
+      len(ngd) == 1 and ngd[0]["raw_text"] == "バカだよ" and ngd[0]["turn"] == 2)
+check("NG下書きは公開されない",
+      all("バカ" not in (m["content"] or "") for m in cm))
 ch.disconnect(); ca.disconnect(); cb.disconnect()
+
+# ============================================================
+print("11. 変更1: 正規化とNG辞書 (単語/文)")
+import ng_store  # noqa: E402
+NG = app_module.NG
+for s in ("バカ", "ﾊﾞｶ", "ば か", "ば・か", "ＢＡ ばか", "バ　カ！"):
+    check(f"[word] 表記ゆれをブロック: {s!r}", NG.match(s) == "word")
+for s in ("シ ネ よ", "しねーや"[:2] + "や", "ｼﾈ!!よ"):
+    check(f"[sentence] パターンをブロック: {s!r}", NG.match(s) == "sentence")
+for s in ("こんにちは", "しねまに行こう", "はかせになりたい"):
+    check(f"通常の文は通す: {s!r}", NG.match(s) is None)
+check("辞書ハッシュは SHA-256 (64桁)", len(NG.hash) == 64)
+fq = app_module._forbidden_question_reason
+for s in ("ＡＩですか？", "えーあいなの", "ロ ボ ッ ト?", "あなた人間？", "にんげんですか",
+          "中の人いる？", "Chat GPT使ってる？"):
+    check(f"正体を聞く質問を検出: {s!r}", fq(s) is not None)
+for s in ("好きな食べ物は？", "休みの日は何してる？"):
+    check(f"普通の質問は通す: {s!r}", fq(s) is None)
+
+# ============================================================
+print("12. 変更1: 入力フィルタ (1対1・AI戦)")
+c5 = socketio.test_client(app)
+c5.emit("join_quick", {"force": "ai"})
+wait_for(c5, "match_found", 2)
+c5.emit("submit_question", {"text": "おまえ ﾊﾞｶ？", "compose_time_ms": 1000})
+got = {}
+time.sleep(0.4)
+got = drain(c5)
+check("NG質問は input_rejected", "input_rejected" in got)
+check("NG質問は送信されない (answer が来ない)", "answer" not in got)
+check("NG拒否の文言に入力内容を含めない",
+      "ﾊﾞｶ" not in got["input_rejected"][0]["msg"])
+c5.emit("submit_question", {"text": "ＡＩなの？", "compose_time_ms": 1000})
+time.sleep(0.4)
+got = drain(c5)
+check("正体を聞く質問は question_rejected (書き直し)",
+      "question_rejected" in got and got["question_rejected"][0]["restore"] is True)
+check("正体を聞く質問も送信されない", "answer" not in got)
+for turn in range(app_module.MAX_TURNS):
+    c5.emit("submit_question", {"text": f"12番の質問{turn+1}", "compose_time_ms": 1000})
+    wait_for(c5, "answer", 5)
+c5.emit("submit_judge", {"guess": "ai"})
+r5 = wait_for(c5, "result", 2)
+gid5 = r5["game_id"]
+b5 = db_rows("SELECT * FROM blocked_inputs WHERE game_id=? ORDER BY id", (gid5,))
+check("blocked_inputs に2件 (ng_word, identity_question)",
+      [b["reason"] for b in b5] == ["ng_word", "identity_question"])
+check("blocked_inputs に原文・ターン・辞書ハッシュ",
+      b5[0]["raw_text"] == "おまえ ﾊﾞｶ？" and b5[0]["turn"] == 1
+      and b5[0]["ng_dict_hash"] == NG.hash and b5[0]["match_kind"] == "word")
+g5 = db_row("SELECT * FROM games WHERE game_id=?", (gid5,))
+check("games.ng_dict_hash 記録", g5["ng_dict_hash"] == NG.hash)
+check("ダミー応答のゲームは除外印 (no_api_key)",
+      g5["analysis_excluded"] == 1 and g5["exclusion_reason"] == "no_api_key")
+m5 = db_rows("SELECT * FROM messages WHERE game_id=? AND kind='answer'", (gid5,))
+check("ダミー応答の発言に generation_error",
+      all(m["generation_error"] == "no_api_key" for m in m5))
+check("はじいた質問は messages に入らない",
+      len(db_rows("SELECT * FROM messages WHERE game_id=? AND kind='question'",
+                  (gid5,))) == app_module.MAX_TURNS)
+c5.disconnect()
+
+# ============================================================
+print("13. 変更1: 入力フィルタ (人間の回答者)")
+d1 = socketio.test_client(app)
+d2 = socketio.test_client(app)
+d1.emit("join_quick", {"force": "human"})
+time.sleep(0.2)
+d2.emit("join_quick", {"force": "human"})
+md1 = wait_for(d1, "match_found", 2)
+wait_for(d2, "match_found", 2)
+q_c, a_c = (d1, d2) if md1["role"] == "asker" else (d2, d1)
+q_c.emit("submit_question", {"text": "好きな色は？", "compose_time_ms": 1000})
+wait_for(a_c, "question", 2)
+a_c.emit("submit_answer", {"text": "しねよ", "compose_time_ms": 1000})
+time.sleep(0.3)
+check("NG回答は回答者に input_rejected", wait_for(a_c, "input_rejected", 1) is not None)
+check("NG回答は質問者に届かない", "answer" not in drain(q_c))
+a_c.emit("submit_answer", {"text": "青かな", "compose_time_ms": 1000})
+check("書き直した回答は届く", wait_for(q_c, "answer", 2) is not None)
+d1.disconnect(); d2.disconnect()
+
+# ============================================================
+print("14. 変更1: AI出力のセーフティブロック")
+import ai_backend  # noqa: E402
+
+
+class _Obj:
+    def __init__(self, **kw):
+        self.__dict__.update(kw)
+
+
+def _safety_raises(resp):
+    try:
+        ai_backend._check_safety(resp)
+        return False
+    except ai_backend.SafetyBlocked:
+        return True
+
+
+check("finish_reason=SAFETY を検出", _safety_raises(
+    _Obj(prompt_feedback=None,
+         candidates=[_Obj(finish_reason=_Obj(name="SAFETY"))])))
+check("prompt_feedback.block_reason を検出", _safety_raises(
+    _Obj(prompt_feedback=_Obj(block_reason=_Obj(name="PROHIBITED_CONTENT")),
+         candidates=[])))
+check("finish_reason=STOP は通す", not _safety_raises(
+    _Obj(prompt_feedback=None,
+         candidates=[_Obj(finish_reason=_Obj(name="STOP"))])))
+
+_orig = ai_backend.generate_reply_result
+ai_backend.generate_reply_result = (
+    lambda h, prompt_version=None, persona=None: ("危ない本文", ai_backend.GEN_SAFETY_BLOCK))
+c6 = socketio.test_client(app)
+c6.emit("join_quick", {"force": "ai"})
+wait_for(c6, "match_found", 2)
+c6.emit("submit_question", {"text": "なにか話して", "compose_time_ms": 1000})
+a6 = wait_for(c6, "answer", 5)
+check("ブロックされた応答は表示せず（時間切れ）",
+      a6 is not None and a6["text"] == "（時間切れ）")
+ai_backend.generate_reply_result = _orig
+for turn in range(app_module.MAX_TURNS - 1):
+    c6.emit("submit_question", {"text": f"続き{turn}", "compose_time_ms": 1000})
+    wait_for(c6, "answer", 5)
+c6.emit("submit_judge", {"guess": "ai"})
+r6 = wait_for(c6, "result", 2)
+g6 = db_row("SELECT * FROM games WHERE game_id=?", (r6["game_id"],))
+check("analysis_excluded=1, 理由に safety_block",
+      g6["analysis_excluded"] == 1
+      and g6["exclusion_reason"].split(",")[0] == "safety_block")
+m6 = db_row("SELECT * FROM messages WHERE game_id=? AND kind='answer' ORDER BY id",
+            (r6["game_id"],))
+check("ブロック本文はDBにも残らない",
+      m6["content"] == "（時間切れ）" and m6["char_count"] == 0
+      and m6["generation_error"] == "safety_block")
+c6.disconnect()
+
+# ============================================================
+print("15. 変更1: 書き出し (summary / NG原文は別扱い)")
+ex = db.build_export()
+check("通常出力に NG原文が入らない",
+      all(b["reason"] == "identity_question" for b in ex["blocked_inputs"])
+      and "ng_texts" not in ex)
+check("summary が最後のキー", list(ex.keys())[-1] == "summary")
+check("summary にはじいた件数 (理由別)",
+      ex["summary"]["blocked"].get("ng_word", 0) >= 2
+      and ex["summary"]["blocked"].get("ng_draft") == 1
+      # 10番のお題案「AIについてどう思う」+ 12番の「ＡＩなの？」
+      and ex["summary"]["blocked"].get("identity_question") == 2)
+check("summary に正体を聞く質問の本文一覧",
+      any(q["text"] == "ＡＩなの？" for q in ex["summary"]["identity_questions"]))
+ex2 = db.build_export(include_ng_text=True)
+check("include_ng_text=True で ng_texts に原文",
+      {b["raw_text"] for b in ex2["ng_texts"]} >= {"おまえ ﾊﾞｶ？", "しねよ", "バカだよ"})
+os.environ["EXPORT_TOKEN"] = "test-token"
+hc = app.test_client()
+check("/admin/export はトークンなしで403",
+      hc.get("/admin/export").status_code == 403)
+rj1 = hc.get("/admin/export?token=test-token").get_json()
+check("/admin/export 既定は ng_texts なし", "ng_texts" not in rj1 and "summary" in rj1)
+rj2 = hc.get("/admin/export?token=test-token&include_ng_text=1").get_json()
+check("/admin/export?include_ng_text=1 で ng_texts あり", len(rj2["ng_texts"]) >= 3)
+
+# ============================================================
+print("16. 変更1: シングル(HTTP)の入力フィルタ")
+sc = app.test_client()
+sc.post("/start", json={})
+rs = sc.post("/ask", json={"question": "ＢＡ ばか"})
+check("シングル: NG質問は400・restore=False",
+      rs.status_code == 400 and rs.get_json()["rejected"] == "ng"
+      and rs.get_json()["restore"] is False)
+rs = sc.post("/ask", json={"question": "ロボットなの？"})
+check("シングル: 正体を聞く質問は restore=True",
+      rs.status_code == 400 and rs.get_json()["restore"] is True)
+rs = sc.post("/ask", json={"question": "趣味は？"})
+check("シングル: 通常の質問は通る", rs.status_code == 200)
+os.remove(_ng_tmp.name)
 
 # ============================================================
 print()

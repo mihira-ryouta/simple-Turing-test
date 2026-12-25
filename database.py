@@ -61,7 +61,18 @@ _MIGRATION_COLUMNS = [
     ("games",    "debriefed",             "INTEGER DEFAULT 0"),
     ("games",    "game_config",           "TEXT"),
     ("surveys",  "target_id",             "TEXT"),     # 回答の対象 player_id (グループの判定理由)
+    # --- 変更1: 入力フィルタ / AI出力の除外印 (旧データは NULL のまま) ---
+    ("games",    "ng_dict_hash",          "TEXT"),     # 使用したNG辞書の SHA-256
+    ("games",    "analysis_excluded",     "INTEGER"),  # 1=解析から除外すべきゲーム
+    ("games",    "exclusion_reason",      "TEXT"),     # safety_block / api_fallback / no_api_key (カンマ区切り)
+    ("messages", "generation_error",      "TEXT"),     # AI発言が本物の生成でない場合の理由
 ]
+
+# 入力フィルタではじいた入力の理由
+BLOCK_IDENTITY = "identity_question"   # 相手の正体を聞く質問 (書き直してもらう)
+BLOCK_NG = "ng_word"                   # NGワードに当たった送信
+BLOCK_NG_DRAFT = "ng_draft"            # NGワードに当たった下書き (チャット戦)
+_NG_REASONS = (BLOCK_NG, BLOCK_NG_DRAFT)
 
 
 def init_db():
@@ -147,6 +158,19 @@ def init_db():
             label     TEXT,                 -- 'ai' / 'human'
             FOREIGN KEY (game_id) REFERENCES games(game_id)
         );
+
+        -- 入力フィルタではじいた入力。games 行は終局時にしか作られないため外部キーは張らない
+        CREATE TABLE IF NOT EXISTS blocked_inputs (
+            id           INTEGER PRIMARY KEY AUTOINCREMENT,
+            game_id      TEXT,
+            turn         INTEGER,
+            created_at   TEXT,
+            raw_text     TEXT,
+            ng_dict_hash TEXT,
+            reason       TEXT,              -- identity_question / ng_word / ng_draft
+            source       TEXT,              -- question / answer / post / proposal / draft
+            match_kind   TEXT               -- NGのとき word / sentence
+        );
         """)
         # --- 既存DBの自動マイグレーション (冪等) ---
         for table, col, decl in _MIGRATION_COLUMNS:
@@ -164,7 +188,8 @@ def save_game(game_id, entry_type, player_count, ai_present,
               ground_truth_identity=None, backfilled=False,
               queue_wait_ms=None, ai_switch_deadline_ms=None,
               prompt_version=None, delay_model_version=None,
-              assignment_mode=None, debriefed=False, game_config=None):
+              assignment_mode=None, debriefed=False, game_config=None,
+              ng_dict_hash=None, analysis_excluded=0, exclusion_reason=None):
     with _conn() as conn:
         conn.execute(
             """INSERT OR REPLACE INTO games
@@ -172,13 +197,15 @@ def save_game(game_id, entry_type, player_count, ai_present,
                 ai_present, ai_count, ai_model, result,
                 ground_truth_identity, backfilled, queue_wait_ms,
                 ai_switch_deadline_ms, prompt_version, delay_model_version,
-                assignment_mode, debriefed, game_config)
-               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                assignment_mode, debriefed, game_config,
+                ng_dict_hash, analysis_excluded, exclusion_reason)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
             (game_id, _now(), entry_type, player_count,
              int(ai_present), ai_count, ai_model, result,
              ground_truth_identity, int(backfilled), queue_wait_ms,
              ai_switch_deadline_ms, prompt_version, delay_model_version,
-             assignment_mode, int(debriefed), game_config),
+             assignment_mode, int(debriefed), game_config,
+             ng_dict_hash, int(analysis_excluded), exclusion_reason),
         )
 
 
@@ -198,24 +225,42 @@ def save_player(game_id, player_id, role, vote_target, correct,
 
 def save_message(game_id, turn, speaker_id, kind, content, reply_to=None,
                  char_count=None, compose_time_ms=None,
-                 displayed_delay_ms=None):
+                 displayed_delay_ms=None, generation_error=None):
     """
     発言を保存し、その行のid(message_id)を返す。
     回答を保存するときは reply_to に元の質問のidを渡すと、質問と回答が紐づく。
     char_count は省略時に len(content) で自動計算する。
+    generation_error: AI発言が本物の生成でないとき (safety_block / api_fallback /
+      no_api_key)。safety_block は本文を表示していないので char_count=0 にする。
     """
     if char_count is None and content is not None:
-        char_count = len(content)
+        char_count = 0 if generation_error == "safety_block" else len(content)
     with _conn() as conn:
         cur = conn.execute(
             """INSERT INTO messages
                (game_id, turn, speaker_id, kind, reply_to, content, created_at,
-                char_count, compose_time_ms, displayed_delay_ms)
-               VALUES (?,?,?,?,?,?,?,?,?,?)""",
+                char_count, compose_time_ms, displayed_delay_ms,
+                generation_error)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?)""",
             (game_id, turn, speaker_id, kind, reply_to, content, _now(),
-             char_count, compose_time_ms, displayed_delay_ms),
+             char_count, compose_time_ms, displayed_delay_ms,
+             generation_error),
         )
         return cur.lastrowid
+
+
+def save_blocked_input(game_id, turn, raw_text, ng_dict_hash, reason,
+                       source, match_kind=None):
+    """入力フィルタではじいた入力を1件記録する。"""
+    with _conn() as conn:
+        conn.execute(
+            """INSERT INTO blocked_inputs
+               (game_id, turn, created_at, raw_text, ng_dict_hash,
+                reason, source, match_kind)
+               VALUES (?,?,?,?,?,?,?,?)""",
+            (game_id, turn, _now(), raw_text, ng_dict_hash,
+             reason, source, match_kind),
+        )
 
 
 def save_annotation(game_id, message_id, annotator_id, kind, free_text=""):
@@ -263,13 +308,47 @@ def mark_debriefed(game_id):
 
 # 書き出し
 
-def export_json(path="export.json"):
+EXPORT_TABLES = ("games", "players", "messages", "annotations", "surveys",
+                 "votes")
+
+
+def build_export(include_ng_text=False):
+    """
+    書き出し用の dict を作る (/admin/export と export_json が共用)。
+      - 通常のテーブルはそのまま
+      - blocked_inputs は「正体を聞く質問」だけを本文ごと入れる。
+        NGワードの原文と下書きは入れず、summary に件数だけ出す
+      - include_ng_text=True のときだけ、最後に ng_texts (NG原文の一覧) を付ける
+        (pull_data.py はこれを別ファイルに分けて保存する)
+      - 最後に summary (件数・はじいた入力の内訳・正体を聞く質問の一覧)
+    """
     out = {}
     with _conn() as conn:
-        for table in ("games", "players", "messages", "annotations", "surveys",
-                      "votes"):
+        for table in EXPORT_TABLES:
             rows = conn.execute(f"SELECT * FROM {table}").fetchall()
             out[table] = [dict(r) for r in rows]
+        blocked = [dict(r) for r in conn.execute(
+            "SELECT * FROM blocked_inputs ORDER BY id").fetchall()]
+    out["blocked_inputs"] = [b for b in blocked if b["reason"] not in _NG_REASONS]
+    by_reason = {}
+    for b in blocked:
+        by_reason[b["reason"]] = by_reason.get(b["reason"], 0) + 1
+    if include_ng_text:
+        out["ng_texts"] = [b for b in blocked if b["reason"] in _NG_REASONS]
+    out["summary"] = {
+        "exported_at": _now(),
+        "counts": {t: len(out[t]) for t in EXPORT_TABLES},
+        "blocked": by_reason,
+        "identity_questions": [
+            {"game_id": b["game_id"], "turn": b["turn"], "source": b["source"],
+             "text": b["raw_text"]}
+            for b in blocked if b["reason"] == BLOCK_IDENTITY],
+    }
+    return out
+
+
+def export_json(path="export.json", include_ng_text=False):
+    out = build_export(include_ng_text=include_ng_text)
     with open(path, "w", encoding="utf-8") as f:
         json.dump(out, f, ensure_ascii=False, indent=2)
     return path

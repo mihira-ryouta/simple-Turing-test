@@ -117,6 +117,38 @@ def _wait_for_rate_limit():
         _last_call_at = time.monotonic()
 
 
+# 生成結果の状態 (messages.generation_error / games.exclusion_reason に記録する)
+GEN_OK = None
+GEN_SAFETY_BLOCK = "safety_block"   # Gemini のセーフティで止められた (本文は表示しない)
+GEN_API_FALLBACK = "api_fallback"   # API失敗でダミー応答に切り替えた
+GEN_NO_API_KEY = "no_api_key"       # APIキーなし(ローカル/テスト)でダミー応答
+
+# セーフティ系の終了理由 (finish_reason)。RECITATION 等はセーフティではないので含めない
+_SAFETY_FINISH_REASONS = {"SAFETY", "PROHIBITED_CONTENT", "BLOCKLIST", "SPII",
+                          "IMAGE_SAFETY"}
+
+
+class SafetyBlocked(Exception):
+    """Gemini の応答がセーフティでブロックされた。リトライしない。"""
+
+
+def _enum_name(v):
+    return getattr(v, "name", None) or (str(v).split(".")[-1] if v else None)
+
+
+def _check_safety(response):
+    """prompt_feedback.block_reason か候補の finish_reason でブロックを判定する。"""
+    fb = getattr(response, "prompt_feedback", None)
+    if fb is not None and getattr(fb, "block_reason", None):
+        raise SafetyBlocked(f"block_reason={_enum_name(fb.block_reason)}")
+    cands = getattr(response, "candidates", None) or []
+    if not cands:
+        raise SafetyBlocked("no_candidates")
+    reason = _enum_name(getattr(cands[0], "finish_reason", None))
+    if reason in _SAFETY_FINISH_REASONS:
+        raise SafetyBlocked(f"finish_reason={reason}")
+
+
 def _get_gemini_reply(history, system_prompt):
     """Geminiを使って応答を生成する (新SDK)。"""
     from google.genai import types
@@ -140,12 +172,21 @@ def _get_gemini_reply(history, system_prompt):
         contents=contents,
         config=config,
     )
+    _check_safety(response)
     return response.text.strip()
 
 
 def generate_reply(history, prompt_version=None, persona=None):
+    """互換用: 本文だけを返す。新しいコードは generate_reply_result を使うこと。"""
+    return generate_reply_result(history, prompt_version, persona)[0]
+
+
+def generate_reply_result(history, prompt_version=None, persona=None):
     """
-    会話履歴を受け取り、AI(回答者)の次の発言を返す。
+    会話履歴を受け取り、(AI(回答者)の次の発言, 生成状態) を返す。
+    生成状態は GEN_OK(None) / GEN_SAFETY_BLOCK / GEN_API_FALLBACK / GEN_NO_API_KEY。
+    セーフティブロック時の本文は "" (呼び出し側で表示しないこと)。
+    ダミー応答の本文は普通の発言に見えるまま返す (プレイヤーに正体が漏れないように)。
 
     history の形式:
       [{"role": "questioner", "text": "好きな食べ物は?"},
@@ -154,7 +195,6 @@ def generate_reply(history, prompt_version=None, persona=None):
 
     prompt_version: PROMPT_VERSIONS のキー。省略時は DEFAULT_PROMPT_VERSION。
     persona: 配役モードの役柄。指定時は ROLEPLAY_TEMPLATE を使う。
-    返り値: AIの発言(文字列)
     """
     if persona:
         system_prompt = ROLEPLAY_TEMPLATE.format(persona=persona)
@@ -166,12 +206,15 @@ def generate_reply(history, prompt_version=None, persona=None):
         for attempt in (1, 2):  # 1回だけリトライ
             try:
                 _wait_for_rate_limit()
-                return _get_gemini_reply(history, system_prompt)
+                return _get_gemini_reply(history, system_prompt), GEN_OK
+            except SafetyBlocked as e:
+                # 同じ入力で再試行しても止められるだけなのでリトライしない
+                print(f"[ai_backend] セーフティでブロック: {e}")
+                return "", GEN_SAFETY_BLOCK
             except Exception as e:
                 print(f"[ai_backend] Gemini呼び出し失敗(試行{attempt}): {e}")
                 if attempt == 1:
                     time.sleep(2.0)  # 少し置いて再試行(429対策の簡易版)
         print("[ai_backend] リトライも失敗、ダミーに切替")
-        return random.choice(_DUMMY_REPLIES)
-    else:
-        return random.choice(_DUMMY_REPLIES)
+        return random.choice(_DUMMY_REPLIES), GEN_API_FALLBACK
+    return random.choice(_DUMMY_REPLIES), GEN_NO_API_KEY
