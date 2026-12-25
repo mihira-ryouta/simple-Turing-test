@@ -212,6 +212,13 @@
     .judge-row button:first-of-type { border-radius: 50px; }
     .judge-row button.sel-h { background: var(--panel); border-color: var(--shu); color: var(--shu); }
     .judge-row button.sel-a { background: var(--panel); border-color: var(--ai); color: var(--ai); }
+    .consent-text { font-size: 13px; line-height: 1.9; max-height: 45vh; overflow-y: auto;
+      padding: 12px 14px; border: 1px solid var(--line); border-radius: 6px; background: var(--panel); }
+    .consent-text p { margin: 0 0 8px; }
+    .consent-text ul { margin: 0; padding-left: 1.2em; }
+    .check-row { display: flex; align-items: center; gap: 10px; font-size: 14px; padding: 6px 0; cursor: pointer; }
+    .check-row input { width: 20px; height: 20px; }
+    .invite-url { width: 100%; font-size: 12px; }
     .reveal-list { text-align: left; font-size: 13px; margin-top: 12px; line-height: 2;
       font-family: var(--sans); border-top: 1px dashed var(--line); padding-top: 10px; }
   </style>
@@ -296,8 +303,41 @@
     <div class="screen menu-screen hidden" id="prepScreen">
       <div class="spinner"></div>
       <div class="prep-text" id="prepText">対戦相手を準備しています…</div>
+      <!-- (ホスト) 招待リンク -->
+      <div id="inviteBox" class="hidden">
+        <label class="field-label">このリンクを参加者に送ってください（<span id="inviteLeft"></span>）</label>
+        <input type="text" id="inviteUrl" class="text-field invite-url" readonly>
+        <div class="prep-note">合言葉は別に伝えてください。リンクの有効期限は10分です（入った後は切れても大丈夫）。</div>
+        <button class="ghost-btn" onclick="copyInvite()">リンクをコピー</button>
+        <button class="ghost-btn" onclick="reissueInvite()">リンクを再発行（古いリンクは使えなくなります）</button>
+      </div>
       <button class="start-btn hidden" id="groupStartBtn" onclick="hostStartGroup()">この人数で開始する</button>
       <button class="ghost-btn" onclick="cancelMatching()">キャンセル</button>
+    </div>
+
+    <!-- 同意画面 (招待リンクから来た人・部屋を作るホスト。Cookieがあれば省く) -->
+    <div class="screen menu-screen hidden" id="consentScreen">
+      <div class="select-label">参加の前に、必ずお読みください</div>
+      <div class="consent-text">{% include consent_template %}</div>
+      <label class="check-row"><input type="checkbox" id="ageCheck"> 18歳以上です</label>
+      <label class="check-row"><input type="checkbox" id="termsCheck"> 上記のデータの取り扱いに同意します</label>
+      <div class="prep-note" id="consentNote"></div>
+      <div class="menu-actions">
+        <button class="start-btn" onclick="submitConsent()">同意して進む</button>
+        <button class="ghost-btn" onclick="cancelConsent()">戻る</button>
+      </div>
+    </div>
+
+    <!-- 招待リンクから: 合言葉の入力 -->
+    <div class="screen menu-screen hidden" id="joinScreen">
+      <div class="select-label">招待された部屋に入る</div>
+      <label class="field-label" id="joinPwLabel">合言葉（ホストから聞いてください）</label>
+      <input type="text" id="joinPwInput" class="text-field" autocomplete="off">
+      <div class="prep-note" id="joinNote"></div>
+      <div class="menu-actions">
+        <button class="start-btn" id="joinBtn" onclick="joinWithInvite()">参加する</button>
+        <button class="ghost-btn" onclick="location.href='/play'">ゲームのトップへ</button>
+      </div>
     </div>
 
     <!-- ルーム作成 (グループ) -->
@@ -308,7 +348,7 @@
           クイックマッチ<span class="mode-sub">すぐに対戦相手を探す</span>
         </button>
         <button class="mode-btn" onclick="chooseVisibility('private')">
-          プライベート<span class="mode-sub">合言葉で友達と対戦</span>
+          プライベート<span class="mode-sub">招待リンクで友達と対戦</span>
         </button>
       </div>
       <button class="ghost-btn" onclick="showScreen('modeScreen')">戻る</button>
@@ -316,8 +356,8 @@
 
     <!-- プライベート設定: 合言葉 + モード -->
     <div class="screen menu-screen hidden" id="privateScreen">
-      <div class="select-label">プライベートルーム（1対1）</div>
-      <label class="field-label">合言葉（ルームの鍵）</label>
+      <div class="select-label">プライベートルーム</div>
+      <label class="field-label">合言葉（招待リンクと一緒に参加者へ伝えます）</label>
       <input type="text" id="roomKeyInput" class="text-field" placeholder="例: neko123" autocomplete="off">
 
       <label class="field-label">対戦モード（部屋を作る人が選ぶ）</label>
@@ -370,6 +410,27 @@
             <button class="num-btn sel" data-n="0">なし</button>
             <button class="num-btn" data-n="1">あり</button>
           </div>
+          <label class="field-label">回答の表示方法</label>
+          <div class="num-row" id="gRevealRow">
+            <button class="num-btn sel" data-n="0">書けた人から</button>
+            <button class="num-btn" data-n="1">制限時間で一斉に</button>
+          </div>
+          <div id="gLimitBlock" class="hidden">
+            <label class="field-label">1ターンの制限時間（秒）</label>
+            <div class="num-row" id="gLimitRow">
+              <button class="num-btn" data-n="30">30</button>
+              <button class="num-btn" data-n="45">45</button>
+              <button class="num-btn sel" data-n="60">60</button>
+              <button class="num-btn" data-n="90">90</button>
+              <button class="num-btn" data-n="120">120</button>
+              <button class="num-btn" data-n="180">180</button>
+            </div>
+          </div>
+          <label class="field-label">回答者に他の回答者の回答を見せる（ターンの締切後）</label>
+          <div class="num-row" id="gVisRow">
+            <button class="num-btn sel" data-n="0">見せない</button>
+            <button class="num-btn" data-n="1">見せる</button>
+          </div>
         </div>
 
         <!-- チャット戦の追加設定 (チャット選択時のみ表示) -->
@@ -406,11 +467,10 @@
       <div class="prep-note" id="privateNote"></div>
 
       <div class="menu-actions">
-        <button class="start-btn" onclick="createPrivate()">部屋を作る（ホスト）</button>
-        <button class="start-btn" style="background:#3d4663" onclick="joinPrivate()">部屋に入る（ゲスト）</button>
+        <button class="start-btn" onclick="createPrivate()">部屋を作って招待リンクを発行</button>
         <button class="ghost-btn" onclick="showScreen('roomCreateScreen')">戻る</button>
       </div>
-      <div class="prep-note">※ 3人以上のグループ戦は次フェーズで実装予定。</div>
+      <div class="prep-note">※ 参加する人は、ホストから届いた招待リンクを開いてください。</div>
     </div>
 
     <!-- ゲーム本体(準備完了後に表示) -->
@@ -525,6 +585,11 @@
     // 条件を直接指定できる (実験者用。games.assignment_mode='forced' で記録される)。
     const urlForce = new URLSearchParams(location.search).get('force');
 
+    // ===== 招待リンク・同意 (変更3)。サーバが埋め込む =====
+    const INVITE_TOKEN = {{ invite_token|default('')|tojson }};
+    const INVITE_ERROR = {{ invite_error|default('')|tojson }};
+    const CONSENT_VERSION = {{ consent_version|tojson }};
+
     // ===== タイピング計測 (決定メモ§4) =====
     // compose_time_ms = 「入力欄に触れてから送信するまで」の実時間。
     // IME変換時間も含む実時間を測る(判別手がかりとして効くのは実時間のため)。
@@ -576,6 +641,7 @@
     }
 
     function resetGameUi() {
+      hideInvite();
       chat.innerHTML = '';
       resultBox.className = 'result hidden';
       restartBtn.classList.add('hidden');
@@ -742,7 +808,8 @@
       // ---- グループ戦 ----
       socket.on('group_lobby', d => {
         showScreen('prepScreen');
-        let t = '合言葉「' + d.key + '」 参加 ' + d.joined + ' / ' + d.needed + ' 人';
+        if (d.is_host) myGroupKey = d.key;   // 部屋の内部ID (手動開始に使う)
+        let t = (d.is_host ? '' : '開始を待っています… ') + '参加 ' + d.joined + ' / ' + d.needed + ' 人';
         if (d.is_host && d.joined >= 2) t += '　(全員揃わなくても開始できます)';
         setPrepText(t);
         document.getElementById('groupStartBtn').classList.toggle(
@@ -783,11 +850,55 @@
 
       socket.on('group_question', d => {
         addMsg(d.text, 'them', '判定者からの質問 ' + d.turn + '/' + d.max_turns);
+        waitNote.classList.add('hidden');
         askBtn.disabled = false;
         questionInput.disabled = false;
         composeStartAt = null;
         questionInput.focus();
         turnInfo.textContent = '回答 ' + d.turn + ' / ' + d.max_turns;
+        // 一斉表示: 判定者と同じ締切までのカウントダウン (0で入力を閉じる)
+        if (d.deadline_ms) startChatCountdown(d.deadline_ms, '回答 ' + d.turn + ' / ' + d.max_turns);
+      });
+
+      // ---- 一斉表示モード (パネル戦) ----
+      socket.on('group_question_sent', d => {
+        waitNote.textContent = '締切で全員の回答が一斉に表示されます…';
+        waitNote.classList.remove('hidden');
+        startChatCountdown(d.deadline_ms, '質問 ' + d.turn + ' / ' + maxTurns);
+      });
+
+      socket.on('group_reveal', d => {
+        stopChatCountdown();
+        waitNote.classList.add('hidden');
+        waitNote.textContent = '相手の返事を待っています…';
+        d.answers.forEach(a => addMsg(a.text, 'them', a.alias));
+      });
+
+      socket.on('group_answer_accepted', () => {
+        pendingBubble = null;
+        waitNote.textContent = '回答しました。締切で全員の回答が一斉に公開されます…';
+        waitNote.classList.remove('hidden');
+      });
+
+      socket.on('group_answer_late', d => {
+        undoPending(false);
+        addMsg('(' + d.msg + ')', 'them', 'システム');
+        askBtn.disabled = true;
+        questionInput.disabled = true;
+      });
+
+      socket.on('group_turn_closed', d => {
+        stopChatCountdown();
+        waitNote.classList.add('hidden');
+        askBtn.disabled = true;
+        questionInput.disabled = true;
+        if (d.timed_out) addMsg('(時間切れでした)', 'them', 'システム');
+        turnInfo.textContent = '回答 ' + d.turn + ' / ' + maxTurns + '　締切';
+      });
+
+      // 変更4: ホストが「見せる」を選んだパネル戦のみ、締まったターンの他の回答が届く
+      socket.on('group_peer_answers', d => {
+        d.answers.forEach(a => addMsg(a.text, 'them', a.alias + '（他の回答者）'));
       });
 
       socket.on('group_answer', d => {
@@ -935,10 +1046,20 @@
       });
 
       // プライベートルーム関連
-      socket.on('private_created', d => {
-        setPrepText(d.msg + '　合言葉:「' + d.key + '」');
+      socket.on('invite_created', d => {
+        if (!myGroupKey) setPrepText('招待リンクを送って、参加を待っています…');
+        showInvite(d);
       });
       socket.on('private_error', d => {
+        hideInvite();
+        if (d.need_consent) consentId = null;
+        if (INVITE_TOKEN) {
+          // 招待リンクから来た人: 合言葉の入力画面に戻す
+          showScreen('joinScreen');
+          document.getElementById('joinNote').textContent = d.msg;
+          if (d.need_consent) ensureConsent(() => showScreen('joinScreen'));
+          return;
+        }
         showScreen('privateScreen');
         document.getElementById('privateNote').textContent = d.msg;
       });
@@ -1027,6 +1148,7 @@
     }
 
     function cancelMatching() {
+      hideInvite();
       if (socket) {
         socket.emit('cancel_private', {});
         socket.disconnect();
@@ -1455,7 +1577,8 @@
 
     // --- プライベートルーム ---
     let privateMode = 'human';
-    const groupCfg = { humans: 2, ai: 1, haa: 0, roleplay: false, level: 1 };
+    const groupCfg = { humans: 2, ai: 1, haa: 0, roleplay: false, level: 1,
+                       reveal: 'as_ready', limit: 60, answersVisible: false };
     function choosePrivateMode(m) {
       privateMode = m;
       document.getElementById('pmHuman').classList.toggle('sel', m === 'human');
@@ -1488,6 +1611,12 @@
     bindNumRow('gHaaRow', n => groupCfg.haa = n);
     bindNumRow('gLevelRow', n => groupCfg.level = n);
     bindNumRow('gRpRow', n => groupCfg.roleplay = n === 1);
+    bindNumRow('gRevealRow', n => {
+      groupCfg.reveal = n === 1 ? 'timed_reveal' : 'as_ready';
+      document.getElementById('gLimitBlock').classList.toggle('hidden', n !== 1);
+    });
+    bindNumRow('gLimitRow', n => groupCfg.limit = n);
+    bindNumRow('gVisRow', n => groupCfg.answersVisible = n === 1);
     const chatCfg = { rounds: 4, deadline_s: 45, char_limit: 100, topic_source: 'fixed' };
     bindNumRow('cRoundsRow', n => chatCfg.rounds = n);
     bindNumRow('cDeadlineRow', n => chatCfg.deadline_s = n);
@@ -1501,22 +1630,33 @@
         document.getElementById('privateNote').textContent = '合言葉を入力してください';
         return;
       }
+      // ホストも、部屋を作る前に同意する (Cookie があれば画面は出ない)
+      ensureConsent(() => doCreatePrivate(key), 'privateScreen');
+    }
+
+    function doCreatePrivate(key) {
+      myGroupKey = null;
       mode = 'online';
       showScreen('prepScreen');
       const s = ensureSocket();
       if (privateMode === 'group' || privateMode === 'chat') {
         setPrepText('グループ部屋を作成しています…');
-        myGroupKey = key;
+        myGroupKey = null;   // サーバが返す部屋IDで上書きされる (group_lobby)
         const payload = {
-          key: key, humans: groupCfg.humans, ai_count: groupCfg.ai,
+          password: key, consent_id: consentId,
+          humans: groupCfg.humans, ai_count: groupCfg.ai,
           human_as_ai: groupCfg.haa, roleplay: groupCfg.roleplay,
           level: groupCfg.level,
         };
         if (privateMode === 'chat') Object.assign(payload, { game: 'chat' }, chatCfg);
+        else Object.assign(payload, { reveal_mode: groupCfg.reveal,
+                                      turn_time_limit: groupCfg.limit,
+                                      answers_visible: groupCfg.answersVisible });
         s.emit('create_group', payload);
       } else {
         setPrepText('部屋を作成しています…');
-        s.emit('create_private', { key: key, mode: privateMode });
+        s.emit('create_private', { password: key, mode: privateMode,
+                                   consent_id: consentId });
       }
     }
 
@@ -1524,29 +1664,124 @@
       if (socket && myGroupKey) socket.emit('start_group', { key: myGroupKey });
     }
 
-    function joinPrivate() {
-      const key = document.getElementById('roomKeyInput').value.trim();
-      if (!key) {
-        document.getElementById('privateNote').textContent = '合言葉を入力してください';
+    // ===== 同意 (変更3) =====
+    // Cookie に現行版の同意が残っていれば画面を出さずに next() へ進む。
+    let consentId = null;
+    let afterConsent = null;
+    let consentBackScreen = 'titleScreen';
+    async function ensureConsent(next, backScreen) {
+      consentBackScreen = backScreen || 'titleScreen';
+      try {
+        const d = await (await fetch('/consent/status')).json();
+        if (d.consented) { consentId = d.consent_id; next(); return; }
+      } catch (e) { /* 通信失敗時は同意画面を出す */ }
+      afterConsent = next;
+      document.getElementById('ageCheck').checked = false;
+      document.getElementById('termsCheck').checked = false;
+      document.getElementById('consentNote').textContent = '';
+      showScreen('consentScreen');
+    }
+
+    async function submitConsent() {
+      const age = document.getElementById('ageCheck').checked;
+      const terms = document.getElementById('termsCheck').checked;
+      const note = document.getElementById('consentNote');
+      if (!age || !terms) {
+        note.textContent = '「18歳以上です」と「同意します」の両方にチェックしてください。';
+        return;
+      }
+      try {
+        const res = await fetch('/consent', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ age_confirmed: true, terms_agreed: true,
+                                 consent_version: CONSENT_VERSION }),
+        });
+        const d = await res.json();
+        if (!res.ok) { note.textContent = d.error; return; }
+        consentId = d.consent_id;
+      } catch (e) {
+        note.textContent = '通信に失敗しました。もう一度お試しください。';
+        return;
+      }
+      const next = afterConsent;
+      afterConsent = null;
+      if (next) next();
+    }
+
+    function cancelConsent() {
+      afterConsent = null;
+      if (INVITE_TOKEN) { location.href = '/play'; return; }
+      showScreen(consentBackScreen);
+    }
+
+    // ===== 招待リンク (ホスト側) =====
+    let inviteTimer = null;
+    function showInvite(d) {
+      const box = document.getElementById('inviteBox');
+      document.getElementById('inviteUrl').value = location.origin + d.path;
+      box.classList.remove('hidden');
+      const until = Date.now() + d.expires_in_s * 1000;
+      if (inviteTimer) clearInterval(inviteTimer);
+      const tick = () => {
+        const left = Math.max(0, Math.ceil((until - Date.now()) / 1000));
+        document.getElementById('inviteLeft').textContent = left > 0
+          ? 'あと ' + Math.floor(left / 60) + '分' + String(left % 60).padStart(2, '0') + '秒有効'
+          : '期限切れ。再発行してください';
+        if (left === 0) { clearInterval(inviteTimer); inviteTimer = null; }
+      };
+      tick();
+      inviteTimer = setInterval(tick, 1000);
+    }
+    function hideInvite() {
+      if (inviteTimer) clearInterval(inviteTimer);
+      inviteTimer = null;
+      document.getElementById('inviteBox').classList.add('hidden');
+    }
+    async function copyInvite() {
+      const el = document.getElementById('inviteUrl');
+      try { await navigator.clipboard.writeText(el.value); }
+      catch (e) { el.select(); document.execCommand('copy'); }
+    }
+    function reissueInvite() {
+      if (socket) socket.emit('reissue_invite', {});
+    }
+
+    // ===== 招待リンク (参加者側) =====
+    function joinWithInvite() {
+      const pw = document.getElementById('joinPwInput').value.trim();
+      if (!pw) {
+        document.getElementById('joinNote').textContent = '合言葉を入力してください';
         return;
       }
       mode = 'online';
       showScreen('prepScreen');
-      setPrepText('部屋を探しています…');
+      setPrepText('部屋に入っています…');
       const s = ensureSocket();
-      s.emit('join_private', { key: key });
+      s.emit('join_private', { token: INVITE_TOKEN, password: pw, consent_id: consentId });
     }
 
     // --- ゲーム後 ---
     function backToSelect() {
       if (socket) { socket.disconnect(); socket = null; }
+      if (INVITE_TOKEN) { location.href = '/play'; return; }  // 招待リンクの画面から抜ける
       document.getElementById('headerHint').textContent =
         '相手はAIのことも、人間のこともあります。';
       showScreen('titleScreen');
     }
 
-    // 起動時はタイトル画面
-    showScreen('titleScreen');
+    // 起動時: 招待リンク (/join/<token>) なら 同意 → 合言葉入力。それ以外はタイトル画面
+    if (INVITE_ERROR) {
+      showScreen('joinScreen');
+      document.getElementById('joinNote').textContent = INVITE_ERROR;
+      document.getElementById('joinPwInput').classList.add('hidden');
+      document.getElementById('joinPwLabel').classList.add('hidden');
+      document.getElementById('joinBtn').classList.add('hidden');
+    } else if (INVITE_TOKEN) {
+      ensureConsent(() => showScreen('joinScreen'));
+    } else {
+      showScreen('titleScreen');
+    }
   </script>
 </body>
 </html>

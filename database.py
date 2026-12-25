@@ -66,6 +66,13 @@ _MIGRATION_COLUMNS = [
     ("games",    "analysis_excluded",     "INTEGER"),  # 1=解析から除外すべきゲーム
     ("games",    "exclusion_reason",      "TEXT"),     # safety_block / api_fallback / no_api_key (カンマ区切り)
     ("messages", "generation_error",      "TEXT"),     # AI発言が本物の生成でない場合の理由
+    # --- 変更2: 回答の一斉表示 (旧データは NULL のまま) ---
+    ("messages", "timed_out",             "INTEGER"),  # 一斉表示で時間切れ=1 (一斉表示以外は NULL)
+    ("messages", "timeout_forced",        "INTEGER"),  # AIにわざと起こした時間切れ=1
+    ("games",    "reveal_mode",           "TEXT"),     # as_ready / timed_reveal / chat_round
+    ("games",    "turn_time_limit",       "INTEGER"),  # 一斉表示・チャットの制限時間(秒)
+    ("games",    "p_ai_timeout",          "REAL"),     # 一斉表示でAIに時間切れを起こす確率
+    ("games",    "answers_visible",       "INTEGER"),  # 回答者が他の回答者の回答を見られたか 1/0
 ]
 
 # 入力フィルタではじいた入力の理由
@@ -171,6 +178,39 @@ def init_db():
             source       TEXT,              -- question / answer / post / proposal / draft
             match_kind   TEXT               -- NGのとき word / sentence
         );
+
+        -- 変更3: 同意の記録 (同意1回につき1行)。個人を特定する情報は持たない
+        CREATE TABLE IF NOT EXISTS consents (
+            consent_id      TEXT PRIMARY KEY,  -- ランダム (Cookie に入れて再表示を省く)
+            consent_version TEXT,              -- 規約の版 (CONSENT_VERSION)
+            text_hash       TEXT,              -- 表示した規約本文の SHA-256
+            consented_at    TEXT,
+            age_confirmed   INTEGER,           -- 「18歳以上です」にチェック
+            terms_agreed    INTEGER            -- 「同意します」にチェック
+        );
+
+        -- 変更3: どの同意に基づいて、どのゲームに、どのプレイヤーとして参加したか
+        --   (Cookie で同意画面を省いた参加も必ず1行書く)
+        CREATE TABLE IF NOT EXISTS consent_links (
+            id         INTEGER PRIMARY KEY AUTOINCREMENT,
+            consent_id TEXT NOT NULL,
+            game_id    TEXT,
+            player_id  TEXT,                   -- p_asker / p_answerer / p_judge / p_プレイヤーA ...
+            role       TEXT,                   -- host / guest
+            linked_at  TEXT
+        );
+
+        -- 変更3: 招待リンク。トークン本体は保存せず SHA-256 のみ
+        CREATE TABLE IF NOT EXISTS invite_tokens (
+            token_hash TEXT PRIMARY KEY,
+            kind       TEXT,                   -- private / group
+            mode       TEXT,                   -- human / shuffle / panel / chat
+            created_at TEXT,
+            expires_at TEXT,
+            use_count  INTEGER DEFAULT 0,      -- 合言葉まで通って参加できた回数
+            revoked_at TEXT,                   -- 再発行で無効にした時刻
+            game_id    TEXT                    -- 開始したゲーム
+        );
         """)
         # --- 既存DBの自動マイグレーション (冪等) ---
         for table, col, decl in _MIGRATION_COLUMNS:
@@ -189,7 +229,9 @@ def save_game(game_id, entry_type, player_count, ai_present,
               queue_wait_ms=None, ai_switch_deadline_ms=None,
               prompt_version=None, delay_model_version=None,
               assignment_mode=None, debriefed=False, game_config=None,
-              ng_dict_hash=None, analysis_excluded=0, exclusion_reason=None):
+              ng_dict_hash=None, analysis_excluded=0, exclusion_reason=None,
+              reveal_mode=None, turn_time_limit=None, p_ai_timeout=None,
+              answers_visible=None):
     with _conn() as conn:
         conn.execute(
             """INSERT OR REPLACE INTO games
@@ -198,14 +240,17 @@ def save_game(game_id, entry_type, player_count, ai_present,
                 ground_truth_identity, backfilled, queue_wait_ms,
                 ai_switch_deadline_ms, prompt_version, delay_model_version,
                 assignment_mode, debriefed, game_config,
-                ng_dict_hash, analysis_excluded, exclusion_reason)
-               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                ng_dict_hash, analysis_excluded, exclusion_reason,
+                reveal_mode, turn_time_limit, p_ai_timeout, answers_visible)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
             (game_id, _now(), entry_type, player_count,
              int(ai_present), ai_count, ai_model, result,
              ground_truth_identity, int(backfilled), queue_wait_ms,
              ai_switch_deadline_ms, prompt_version, delay_model_version,
              assignment_mode, int(debriefed), game_config,
-             ng_dict_hash, int(analysis_excluded), exclusion_reason),
+             ng_dict_hash, int(analysis_excluded), exclusion_reason,
+             reveal_mode, turn_time_limit, p_ai_timeout,
+             None if answers_visible is None else int(bool(answers_visible))),
         )
 
 
@@ -225,26 +270,30 @@ def save_player(game_id, player_id, role, vote_target, correct,
 
 def save_message(game_id, turn, speaker_id, kind, content, reply_to=None,
                  char_count=None, compose_time_ms=None,
-                 displayed_delay_ms=None, generation_error=None):
+                 displayed_delay_ms=None, generation_error=None,
+                 timed_out=None, timeout_forced=None):
     """
     発言を保存し、その行のid(message_id)を返す。
     回答を保存するときは reply_to に元の質問のidを渡すと、質問と回答が紐づく。
     char_count は省略時に len(content) で自動計算する。
     generation_error: AI発言が本物の生成でないとき (safety_block / api_fallback /
-      no_api_key)。safety_block は本文を表示していないので char_count=0 にする。
+      no_api_key)。
+    timed_out / timeout_forced: 一斉表示モードの時間切れ (それ以外は None)。
+    safety_block と時間切れは本文を表示していないので char_count=0 にする。
     """
     if char_count is None and content is not None:
-        char_count = 0 if generation_error == "safety_block" else len(content)
+        char_count = (0 if generation_error == "safety_block" or timed_out
+                      else len(content))
     with _conn() as conn:
         cur = conn.execute(
             """INSERT INTO messages
                (game_id, turn, speaker_id, kind, reply_to, content, created_at,
                 char_count, compose_time_ms, displayed_delay_ms,
-                generation_error)
-               VALUES (?,?,?,?,?,?,?,?,?,?,?)""",
+                generation_error, timed_out, timeout_forced)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)""",
             (game_id, turn, speaker_id, kind, reply_to, content, _now(),
              char_count, compose_time_ms, displayed_delay_ms,
-             generation_error),
+             generation_error, timed_out, timeout_forced),
         )
         return cur.lastrowid
 
@@ -261,6 +310,71 @@ def save_blocked_input(game_id, turn, raw_text, ng_dict_hash, reason,
             (game_id, turn, _now(), raw_text, ng_dict_hash,
              reason, source, match_kind),
         )
+
+
+def save_consent(consent_id, consent_version, text_hash,
+                 age_confirmed, terms_agreed):
+    with _conn() as conn:
+        conn.execute(
+            """INSERT INTO consents
+               (consent_id, consent_version, text_hash, consented_at,
+                age_confirmed, terms_agreed)
+               VALUES (?,?,?,?,?,?)""",
+            (consent_id, consent_version, text_hash, _now(),
+             int(age_confirmed), int(terms_agreed)),
+        )
+
+
+def consent_valid(consent_id, consent_version):
+    """その同意IDが、指定の版で・年齢確認と同意の両方つきで記録されているか。"""
+    if not consent_id:
+        return False
+    with _conn() as conn:
+        row = conn.execute(
+            """SELECT 1 FROM consents WHERE consent_id=? AND consent_version=?
+               AND age_confirmed=1 AND terms_agreed=1""",
+            (consent_id, consent_version)).fetchone()
+    return row is not None
+
+
+def save_consent_link(consent_id, game_id, player_id, role):
+    with _conn() as conn:
+        conn.execute(
+            """INSERT INTO consent_links
+               (consent_id, game_id, player_id, role, linked_at)
+               VALUES (?,?,?,?,?)""",
+            (consent_id, game_id, player_id, role, _now()),
+        )
+
+
+def save_invite(token_hash, kind, mode, expires_at_iso):
+    with _conn() as conn:
+        conn.execute(
+            """INSERT INTO invite_tokens
+               (token_hash, kind, mode, created_at, expires_at)
+               VALUES (?,?,?,?,?)""",
+            (token_hash, kind, mode, _now(), expires_at_iso),
+        )
+
+
+def invite_used(token_hash):
+    with _conn() as conn:
+        conn.execute("UPDATE invite_tokens SET use_count=use_count+1 "
+                     "WHERE token_hash=?", (token_hash,))
+
+
+def invite_revoke(token_hash):
+    with _conn() as conn:
+        conn.execute("UPDATE invite_tokens SET revoked_at=? "
+                     "WHERE token_hash=? AND revoked_at IS NULL",
+                     (_now(), token_hash))
+
+
+def invite_set_game(token_hashes, game_id):
+    with _conn() as conn:
+        for h in token_hashes:
+            conn.execute("UPDATE invite_tokens SET game_id=? WHERE token_hash=?",
+                         (game_id, h))
 
 
 def save_annotation(game_id, message_id, annotator_id, kind, free_text=""):
@@ -309,7 +423,7 @@ def mark_debriefed(game_id):
 # 書き出し
 
 EXPORT_TABLES = ("games", "players", "messages", "annotations", "surveys",
-                 "votes")
+                 "votes", "consents", "consent_links", "invite_tokens")
 
 
 def build_export(include_ng_text=False):

@@ -225,3 +225,8 @@ analysis/
 .DS_Store
 
 過去の記録/
+# pull_data.py の保存先 (本番データ・NG原文。git に入れない)
+archive/
+
+# データの流出を防ぐ
+pull_data.py
