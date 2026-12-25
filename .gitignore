@@ -220,6 +220,7 @@ __marimo__/
 
 *.db
 prompts.txt
+ng_words.txt
 analysis/
 .DS_Store
 

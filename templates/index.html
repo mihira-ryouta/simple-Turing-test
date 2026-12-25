@@ -546,6 +546,27 @@
       div.innerHTML = '<div class="label">' + label + '</div>' + escapeHtml(text);
       chat.appendChild(div);
       chat.scrollTop = chat.scrollHeight;
+      return div;
+    }
+
+    // ===== 送信したが、サーバではじかれるかもしれない発言 =====
+    // 正体を聞く質問 → 吹き出しを消し、入力欄に文を戻して書き直してもらう
+    // NGワード       → 吹き出しを消し、文は戻さない (入力内容を再表示しない)
+    let pendingBubble = null;
+    let pendingText = '';
+    function setPending(div, text) {
+      pendingBubble = div;
+      pendingText = text;
+    }
+    function undoPending(restore) {
+      if (pendingBubble) pendingBubble.remove();
+      questionInput.value = restore ? pendingText : '';
+      pendingBubble = null;
+      pendingText = '';
+      waitNote.classList.add('hidden');
+      askBtn.disabled = false;
+      questionInput.disabled = false;
+      questionInput.focus();
     }
 
     function escapeHtml(s) {
@@ -615,7 +636,7 @@
       const composeMs = takeComposeTime();
       askBtn.disabled = true;
       questionInput.disabled = true;
-      addMsg(q, 'you', 'あなた');
+      setPending(addMsg(q, 'you', 'あなた'), q);
       questionInput.value = '';
       waitNote.classList.remove('hidden');
       const tSend = Date.now();
@@ -627,6 +648,13 @@
           body: JSON.stringify({ question: q, compose_time_ms: composeMs })
         });
         const data = await res.json();
+        if (data.rejected) {
+          // 送信されなかった: 自分の吹き出しを消す (正体を聞く質問なら文を戻す)
+          addMsg('(' + data.error + ')', 'them', 'システム');
+          undoPending(!!data.restore);
+          return;
+        }
+        pendingBubble = null;
         if (data.error) {
           waitNote.classList.add('hidden');
           addMsg('(' + data.error + ')', 'them', 'システム');
@@ -832,6 +860,8 @@
           questionInput.disabled = true;
         } else {
           addMsg('(' + d.msg + ')', 'them', 'システム');
+          if (d.restore) questionInput.value = pendingText;  // 正体系は書き直してもらう
+          pendingText = '';
           askBtn.disabled = false;
           questionInput.disabled = false;
         }
@@ -913,13 +943,27 @@
         document.getElementById('privateNote').textContent = d.msg;
       });
 
-      // 禁止パターンの質問(正体を直接聞く等)は送信されず突き返される
+      // 禁止パターンの質問(正体を直接聞く等)は送信されず突き返される → 書き直し
       socket.on('question_rejected', d => {
-        waitNote.classList.add('hidden');
         addMsg('(' + d.msg + ')', 'them', 'システム');
-        askBtn.disabled = false;
-        questionInput.disabled = false;
-        questionInput.focus();
+        undoPending(d.restore !== false);
+      });
+
+      // NGワードを含む入力は送信されない。入力内容は画面に戻さない
+      socket.on('input_rejected', d => {
+        addMsg('(' + d.msg + ')', 'them', 'システム');
+        if (role === 'chat') {
+          chatPosted = false;
+          waitNote.classList.add('hidden');
+          questionInput.value = '';
+          if (chatCanPost()) {
+            askBtn.disabled = false;
+            questionInput.disabled = false;
+            questionInput.focus();
+          }
+          return;
+        }
+        undoPending(false);
       });
 
       // (回答者) 質問を受信
@@ -1196,6 +1240,7 @@
         askBtn.disabled = true;
         questionInput.disabled = true;
         if (chatPhase === 'proposal') {
+          pendingText = text;
           socket.emit('chat_propose', { text: text });
           questionInput.value = '';
         } else if (chatCanPost()) {
@@ -1206,7 +1251,7 @@
       const composeMs = takeComposeTime();
       askBtn.disabled = true;
       questionInput.disabled = true;
-      addMsg(text, 'you', 'あなた');
+      setPending(addMsg(text, 'you', 'あなた'), text);
       questionInput.value = '';
       if (role === 'asker') {
         waitNote.classList.remove('hidden');

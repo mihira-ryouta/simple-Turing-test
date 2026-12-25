@@ -41,6 +41,7 @@ from flask_socketio import SocketIO, emit
 import ai_backend
 import database as db
 import delay_model
+import ng_store
 
 app = Flask(__name__)
 # デプロイ時は環境変数 SECRET_KEY を必ず設定する (Renderなら generateValue で自動生成)
@@ -71,24 +72,104 @@ QUICK_ENTRY = "quick"
 
 # 質問者(人間)が禁止されている質問のパターン。
 #   相手の正体(AI/人間)を直接尋ねたり、生物学的な扱いを尋ねたりする質問は、
-#   会話内容からの判断という研究の主眼から外れるため、送信前に弾く。
-FORBIDDEN_QUESTION_PATTERNS = [
-    re.compile(r"AI|人工知能|ロボット|ボット|[Bb]ot", re.IGNORECASE),
-    re.compile(r"人間ですか|人間かどうか|人ですか|本物の人間|生身の人間|生きた人間"),
-    re.compile(r"生物ですか|生物学的|血液型|心臓は|呼吸は|臓器|DNA|遺伝子"),
+#   会話内容からの判断という研究の主眼から外れるため、送信前に弾いて書き直してもらう。
+#   照合は ng_store.normalize をかけた文に対して行う
+#   (全角「ＡＩ」・カタカナ/ひらがな・空白や記号の挿入をすり抜けさせないため)。
+#   そのためパターンは「小文字・ひらがな・記号なし」で書く。
+#   研究のルールなので本文はコードに置く (NG辞書とは別管理)。
+_IDENTITY_QUESTION_SOURCES = [
+    r"ai|えーあい|えいあい|人工知能|じんこうちのう|ろぼっと|ぼっと|bot"
+    r"|chatgpt|gpt|gemini|じぇみに|claude|くろーど|llm",
+    r"(人間|にんげん)(ですか|でしょうか|なの|なん|じゃない|だよね|かどうか|か$|$|だったり)"
+    r"|人ですか|本物の(人間|にんげん)|生身|生きた(人間|にんげん)|中の人|なかのひと|中身は",
+    r"生物ですか|生物学的|血液型|心臓は|呼吸は|臓器|dna|遺伝子",
+    r"(機械|きかい|ぷろぐらむ)(ですか|なの|なん|じゃない)",
 ]
+FORBIDDEN_QUESTION_PATTERNS = [re.compile(ng_store.normalize_pattern(p))
+                               for p in _IDENTITY_QUESTION_SOURCES]
 FORBIDDEN_QUESTION_MSG = (
     "相手の正体(AI/人間)を直接尋ねたり、生物学的な扱いを尋ねたりする質問は禁止です。"
-    "会話の内容から判断してください。"
+    "会話の内容から判断できるように、質問を書き直してください。"
 )
+# NGワード: 入力内容は画面に戻さない。どの語に当たったかも伝えない (中立的な文言)
+NG_REJECT_MSG = "送信できない表現が含まれていたため、送信しませんでした。別の表現で入力してください。"
+
+# 表示しない応答(セーフティブロック等)の代わりに出す文言
+TIMEOUT_TEXT = "（時間切れ）"
+
+# NG辞書 (起動時に1回だけ読む。無ければ起動失敗 = 黙って辞書なしで動かさない)
+NG = ng_store.load()
+print("[ng_store] 読み込み元:", NG.path)
+print("[ng_store] sha256:", NG.hash)
 
 
 def _forbidden_question_reason(text):
     """禁止パターンに一致すれば理由文字列、問題なければNoneを返す。"""
+    n = ng_store.normalize(text)
     for pat in FORBIDDEN_QUESTION_PATTERNS:
-        if pat.search(text):
+        if pat.search(n):
             return FORBIDDEN_QUESTION_MSG
     return None
+
+
+def _screen_input(game_id, turn, text, source, identity_check):
+    """
+    入力を送信前に検査する。問題なければ None。
+    はじいた場合は blocked_inputs に記録して {"kind", "msg", "restore"} を返す。
+      kind='ng'       … NGワード。restore=False (入力内容を画面に戻さない)
+      kind='identity' … 正体を聞く質問。restore=True (書き直してもらう)
+    NGを先に見る (不快な文面を入力欄に戻さないため)。
+    """
+    match_kind = NG.match(text)
+    if match_kind:
+        db.save_blocked_input(game_id, turn, text, NG.hash, db.BLOCK_NG,
+                              source, match_kind)
+        return {"kind": "ng", "msg": NG_REJECT_MSG, "restore": False}
+    if identity_check and _forbidden_question_reason(text):
+        db.save_blocked_input(game_id, turn, text, NG.hash,
+                              db.BLOCK_IDENTITY, source)
+        return {"kind": "identity", "msg": FORBIDDEN_QUESTION_MSG,
+                "restore": True}
+    return None
+
+
+def _emit_rejection(rej):
+    """(Socket.IO) はじいたことを入力者本人にだけ返す。"""
+    if rej["kind"] == "identity":
+        emit("question_rejected", {"msg": rej["msg"], "restore": True})
+    else:
+        emit("input_rejected", {"msg": rej["msg"]})
+
+
+def _exclusion(entries):
+    """
+    発言列の generation_error から games.analysis_excluded / exclusion_reason を作る。
+    理由は出現順・重複なしのカンマ区切り (例: 'safety_block')。
+    """
+    reasons = []
+    for e in entries:
+        r = e.get("generation_error")
+        if r and r not in reasons:
+            reasons.append(r)
+    return (1 if reasons else 0), (",".join(reasons) or None)
+
+
+def _ai_reply(history, prompt_version, persona=None):
+    """
+    AIの返答を生成し (本文, 生成状態) を返す。
+    セーフティブロックは本文を見せず TIMEOUT_TEXT に置き換える。
+    """
+    text, err = ai_backend.generate_reply_result(
+        history, prompt_version=prompt_version, persona=persona)
+    if err == ai_backend.GEN_SAFETY_BLOCK:
+        text = TIMEOUT_TEXT
+    return text, err
+
+
+def _reply_delay_s(text, err):
+    """b1の表示遅延。表示しなかった応答は本文長0として引く。"""
+    n = 0 if err == ai_backend.GEN_SAFETY_BLOCK else len(text)
+    return delay_model.draw_reply_delay_s(n)
 
 
 # アプリ起動時にDBを用意
@@ -169,9 +250,6 @@ def ask():
     question = (data.get("question") or "").strip()
     if not question:
         return jsonify({"error": "質問が空です"}), 400
-    forbidden_reason = _forbidden_question_reason(question)
-    if forbidden_reason:
-        return jsonify({"error": forbidden_reason}), 400
     compose_time_ms = data.get("compose_time_ms")
 
     history = session.get("history", [])
@@ -180,17 +258,24 @@ def ask():
     if turn >= MAX_TURNS:
         return jsonify({"error": "質問回数の上限です。判定してください。"}), 400
 
+    rej = _screen_input(session.get("game_id"), turn + 1, question,
+                        "question", identity_check=True)
+    if rej:
+        return jsonify({"error": rej["msg"], "rejected": rej["kind"],
+                        "restore": rej["restore"]}), 400
+
     history.append({
         "role": "questioner", "text": question,
         "compose_time_ms": compose_time_ms,
     })
-    reply = ai_backend.generate_reply(
-        history, prompt_version=session.get("prompt_version"))
-    delay_s = delay_model.draw_reply_delay_s(len(reply))
+    # AIには「表示された文」だけを渡す (role=ai の text)
+    reply, gen_err = _ai_reply(history, session.get("prompt_version"))
+    delay_s = _reply_delay_s(reply, gen_err)
     delay_ms = int(delay_s * 1000)
     history.append({
         "role": "ai", "text": reply,
         "displayed_delay_ms": delay_ms,
+        "generation_error": gen_err,
     })
 
     turn += 1
@@ -216,7 +301,10 @@ def judge():
     game_id = session.get("game_id")
     if game_id and not session.get("saved"):
         result = "human_win" if correct else "ai_win"
+        excluded, excl_reason = _exclusion(session.get("history", []))
         db.save_game(
+            ng_dict_hash=NG.hash,
+            analysis_excluded=excluded, exclusion_reason=excl_reason,
             game_id=game_id, entry_type="single", player_count=2,
             ai_present=(answer == "ai"),
             ai_count=1 if answer == "ai" else 0,
@@ -248,7 +336,8 @@ def judge():
                 db.save_message(
                     game_id, turn, OPPONENT_KEY, "answer", h["text"],
                     reply_to=last_question_id,
-                    displayed_delay_ms=h.get("displayed_delay_ms"))
+                    displayed_delay_ms=h.get("displayed_delay_ms"),
+                    generation_error=h.get("generation_error"))
         session["saved"] = True
 
     return jsonify({
@@ -323,13 +412,12 @@ def admin_export():
     expected = os.environ.get("EXPORT_TOKEN")
     if not expected or request.args.get("token", "") != expected:
         return jsonify({"error": "unauthorized"}), 403
-    out = {}
-    with db._conn() as conn:
-        for table in ("games", "players", "messages",
-                      "annotations", "surveys", "votes"):
-            rows = conn.execute(f"SELECT * FROM {table}").fetchall()
-            out[table] = [dict(r) for r in rows]
-    return jsonify(out)
+    # NGワードの原文・下書きは ?include_ng_text=1 のときだけ ng_texts に入れる
+    include_ng = request.args.get("include_ng_text") == "1"
+    out = db.build_export(include_ng_text=include_ng)
+    resp = app.response_class(
+        json.dumps(out, ensure_ascii=False), mimetype="application/json")
+    return resp
 
 
 
@@ -934,21 +1022,22 @@ def _group_ai_task(room_id, panel_index):
             history.append({"role": "questioner", "text": e["text"]})
         elif e["kind"] == "answer" and e["alias"] == p["alias"]:
             history.append({"role": "ai", "text": e["text"]})
-    reply = ai_backend.generate_reply(
-        history, prompt_version=room["prompt_version"],
-        persona=p["persona"])
-    delay_s = delay_model.draw_reply_delay_s(len(reply))
+    reply, gen_err = _ai_reply(history, room["prompt_version"],
+                               persona=p["persona"])
+    delay_s = _reply_delay_s(reply, gen_err)
     socketio.sleep(delay_s)
     room = _group_room(room_id)
     if not room:
         return
     _group_receive_answer(room_id, p["alias"], reply,
                           compose_time_ms=None,
-                          displayed_delay_ms=int(delay_s * 1000))
+                          displayed_delay_ms=int(delay_s * 1000),
+                          generation_error=gen_err)
 
 
 def _group_receive_answer(room_id, alias, text,
-                          compose_time_ms, displayed_delay_ms):
+                          compose_time_ms, displayed_delay_ms,
+                          generation_error=None):
     """人間/AI共通の回答受付。判定者へ中継し、全員揃ったらターンを締める。"""
     room = _group_room(room_id)
     if not room or alias not in room["pending"]:
@@ -957,7 +1046,8 @@ def _group_receive_answer(room_id, alias, text,
     room["log"].append({"kind": "answer", "turn": room["turn"],
                         "alias": alias, "text": text,
                         "compose_time_ms": compose_time_ms,
-                        "displayed_delay_ms": displayed_delay_ms})
+                        "displayed_delay_ms": displayed_delay_ms,
+                        "generation_error": generation_error})
     active = [p for p in room["panel"]
               if not p["left"] or p["sid"] is None]
     socketio.emit("group_answer",
@@ -986,9 +1076,10 @@ def _on_group_question(data):
     text = ((data or {}).get("text") or "").strip()
     if not text:
         return
-    forbidden_reason = _forbidden_question_reason(text)
-    if forbidden_reason:
-        emit("question_rejected", {"msg": forbidden_reason})
+    rej = _screen_input(room["game_id"], room["turn"] + 1, text,
+                        "question", identity_check=True)
+    if rej:
+        _emit_rejection(rej)
         return
     room["turn"] += 1
     room["log"].append({"kind": "question", "turn": room["turn"],
@@ -1017,10 +1108,15 @@ def _on_group_answer(data):
     if not room:
         return
     me = next((p for p in room["panel"] if p["sid"] == sid), None)
-    if me is None:
+    if me is None or me["alias"] not in room["pending"]:
         return
     text = ((data or {}).get("text") or "").strip()
     if not text:
+        return
+    rej = _screen_input(room["game_id"], room["turn"], text,
+                        "answer", identity_check=False)
+    if rej:
+        _emit_rejection(rej)
         return
     _group_receive_answer(room_id, me["alias"], text,
                           compose_time_ms=(data or {}).get("compose_time_ms"),
@@ -1032,7 +1128,10 @@ def _save_group_game(room, labels, n_correct, n_total):
         return
     game_id = room["game_id"]
     ai_n = sum(1 for p in room["panel"] if p["kind"] == "ai")
+    excluded, excl_reason = _exclusion(room["log"])
     db.save_game(
+        ng_dict_hash=NG.hash,
+        analysis_excluded=excluded, exclusion_reason=excl_reason,
         game_id=game_id, entry_type=GROUP_ENTRY,
         player_count=1 + len(room["panel"]),
         ai_present=ai_n > 0, ai_count=ai_n,
@@ -1068,7 +1167,8 @@ def _save_group_game(room, labels, n_correct, n_total):
                 game_id, e["turn"], "p_" + e["alias"], "answer",
                 e["text"], reply_to=qid_by_turn.get(e["turn"]),
                 compose_time_ms=e["compose_time_ms"],
-                displayed_delay_ms=e["displayed_delay_ms"])
+                displayed_delay_ms=e["displayed_delay_ms"],
+                generation_error=e.get("generation_error"))
     room["saved"] = True
 
 
@@ -1251,6 +1351,7 @@ def _start_chat(g):
         "proposals": {},         # alias -> お題案
         "posts": {},             # 今ラウンドの投稿 alias -> {text, compose_time_ms}
         "drafts": {},            # 今ラウンドの下書き alias -> text
+        "ng_drafts": {},         # 今ラウンドでNGに当たった最後の下書き alias -> text
         "closed_round": 0,
         "votes": {},             # alias -> {対象alias: 'ai'|'human'}
         "log": [],
@@ -1330,7 +1431,7 @@ def _chat_begin_round(room_id, r):
     topic = (room["topics"][r - 1] if talk
              else CHAT_DISCUSS_TOPICS[r - cfg["rounds"] - 1])
     room.update(phase="talk" if talk else "discuss", round=r, topic=topic,
-                posts={}, drafts={})
+                posts={}, drafts={}, ng_drafts={})
     room["log"].append({"kind": "topic" if talk else "discuss_topic",
                         "round": r, "alias": None, "text": topic,
                         "compose_time_ms": None})
@@ -1386,13 +1487,16 @@ def _chat_ai_task(room_id, panel_index, r):
         history = _chat_ai_history(room, p["alias"])
         prompt_version = room["prompt_version"]
         limit = room["config"]["char_limit"]
-    reply = ai_backend.generate_reply(history, prompt_version=prompt_version)
+    reply, gen_err = ai_backend.generate_reply_result(
+        history, prompt_version=prompt_version)
     with _chat_lock:
         room = _chat_room(room_id)
         if not room or room["round"] != r or room["phase"] not in ("talk", "discuss"):
             return
+        # セーフティブロックは本文を見せない (締切時に「未投稿」と同じ扱いで公開)
         room["posts"][p["alias"]] = {"text": reply[:limit],
-                                     "compose_time_ms": None}
+                                     "compose_time_ms": None,
+                                     "generation_error": gen_err}
         _chat_close_if_all_posted(room_id)
 
 
@@ -1423,21 +1527,31 @@ def _chat_close_round(room_id, r):
             return
         room["closed_round"] = r
         room["phase"] = "reveal"
+        # NGに当たった下書きは「こういう文が考えられていた」記録として、
+        # 1人1ラウンドにつき最後の1件だけ残す (公開も自動投稿もしない)
+        for a, t in room["ng_drafts"].items():
+            db.save_blocked_input(room["game_id"], r, t, NG.hash,
+                                  db.BLOCK_NG_DRAFT, "draft", NG.match(t))
         out = []
         for p in room["people"]:
             if p["left"]:
                 continue
             a = p["alias"]
+            gen_err = None
             if a in room["posts"]:
                 kind = "post"
                 text = room["posts"][a]["text"]
                 ct = room["posts"][a]["compose_time_ms"]
+                gen_err = room["posts"][a].get("generation_error")
+                if gen_err == ai_backend.GEN_SAFETY_BLOCK:
+                    kind, text = "post_empty", ""
             elif room["drafts"].get(a):
                 kind, text, ct = "post_auto", room["drafts"][a], None
             else:
                 kind, text, ct = "post_empty", "", None
             room["log"].append({"kind": kind, "round": r, "alias": a,
-                                "text": text, "compose_time_ms": ct})
+                                "text": text, "compose_time_ms": ct,
+                                "generation_error": gen_err})
             out.append({"alias": a, "text": text})
         for p in _chat_humans(room):
             socketio.emit("chat_reveal", {"round": r, "posts": out}, to=p["sid"])
@@ -1479,9 +1593,13 @@ def _on_chat_propose(data):
         text = ((data or {}).get("text") or "").strip()[:CHAT_TOPIC_MAX]
         if not me or not text:
             return
-        if _forbidden_question_reason(text):
+        rej = _screen_input(room["game_id"], 0, text, "proposal",
+                            identity_check=True)
+        if rej:
+            msg = ("正体(AI/人間)に関わるお題は使えません。書き直してください"
+                   if rej["kind"] == "identity" else rej["msg"])
             emit("chat_propose_result",
-                 {"ok": False, "msg": "正体(AI/人間)に関わるお題は使えません"})
+                 {"ok": False, "msg": msg, "restore": rej["restore"]})
             return
         room["proposals"][me["alias"]] = text
         emit("chat_propose_result", {"ok": True})
@@ -1500,8 +1618,12 @@ def _on_chat_draft(data):
         me = _chat_me(room, sid)
         if not me or me["alias"] in room["posts"]:
             return
-        text = ((data or {}).get("text") or "").strip()
-        room["drafts"][me["alias"]] = text[:room["config"]["char_limit"]]
+        text = ((data or {}).get("text") or "").strip()[:room["config"]["char_limit"]]
+        if text and NG.match(text):
+            # NGの下書きは自動投稿させない。記録は締切時に最後の1件だけ (件数を膨らませない)
+            room["ng_drafts"][me["alias"]] = text
+            text = ""
+        room["drafts"][me["alias"]] = text
 
 
 @socketio.on("chat_post")
@@ -1518,6 +1640,11 @@ def _on_chat_post(data):
             return
         text = ((data or {}).get("text") or "").strip()
         if not text:
+            return
+        rej = _screen_input(room["game_id"], room["round"], text, "post",
+                            identity_check=False)
+        if rej:
+            _emit_rejection(rej)
             return
         room["posts"][me["alias"]] = {
             "text": text[:room["config"]["char_limit"]],
@@ -1606,7 +1733,10 @@ def _save_chat_game(room):
         for a, label in labels.items():
             n_total += 1
             n_correct += int((label == "ai") == (kind_of[a] == "ai"))
+    excluded, excl_reason = _exclusion(room["log"])
     db.save_game(
+        ng_dict_hash=NG.hash,
+        analysis_excluded=excluded, exclusion_reason=excl_reason,
         game_id=game_id, entry_type=CHAT_ENTRY,
         player_count=len(room["people"]),
         ai_present=ai_n > 0, ai_count=ai_n,
@@ -1634,7 +1764,8 @@ def _save_chat_game(room):
             game_id, e["round"], speaker, e["kind"], e["text"],
             reply_to=(topic_id.get(e["round"])
                       if e["kind"].startswith("post") else None),
-            compose_time_ms=e["compose_time_ms"])
+            compose_time_ms=e["compose_time_ms"],
+            generation_error=e.get("generation_error"))
         if e["kind"] in ("topic", "discuss_topic"):
             topic_id[e["round"]] = mid
     room["saved"] = True
@@ -1678,11 +1809,11 @@ def _ai_reply_task(room_id):
     room = _rooms.get(room_id)
     if not room:
         return
-    reply = ai_backend.generate_reply(
+    reply, gen_err = _ai_reply(
         [{"role": ("questioner" if h["role"] == "questioner" else "ai"),
           "text": h["text"]} for h in room["history"]],
-        prompt_version=room["prompt_version"])
-    delay_s = delay_model.draw_reply_delay_s(len(reply))
+        room["prompt_version"])
+    delay_s = _reply_delay_s(reply, gen_err)
     socketio.sleep(delay_s)
 
     room = _rooms.get(room_id)  # 待っている間に部屋が消えていないか再確認
@@ -1691,6 +1822,7 @@ def _ai_reply_task(room_id):
     room["history"].append({
         "role": "answerer", "text": reply,
         "displayed_delay_ms": int(delay_s * 1000),
+        "generation_error": gen_err,
     })
     room["turn"] += 1
     can_judge = room["turn"] >= MAX_TURNS
@@ -1713,9 +1845,10 @@ def _on_question(data):
     text = ((data or {}).get("text") or "").strip()
     if not text:
         return
-    forbidden_reason = _forbidden_question_reason(text)
-    if forbidden_reason:
-        emit("question_rejected", {"msg": forbidden_reason})
+    rej = _screen_input(room["game_id"], room["turn"] + 1, text,
+                        "question", identity_check=True)
+    if rej:
+        _emit_rejection(rej)
         return
     room["history"].append({
         "role": "questioner", "text": text,
@@ -1742,6 +1875,11 @@ def _on_answer(data):
     text = ((data or {}).get("text") or "").strip()
     if not text:
         return
+    rej = _screen_input(room["game_id"], room["turn"] + 1, text,
+                        "answer", identity_check=False)
+    if rej:
+        _emit_rejection(rej)
+        return
     room["history"].append({
         "role": "answerer", "text": text,
         "compose_time_ms": (data or {}).get("compose_time_ms"),
@@ -1764,7 +1902,10 @@ def _save_online_game(room, guess, correct):
     game_id = room["game_id"]
     is_ai = room["is_ai"]
     result = "human_correct" if correct else "human_wrong"
+    excluded, excl_reason = _exclusion(room["history"])
     db.save_game(
+        ng_dict_hash=NG.hash,
+        analysis_excluded=excluded, exclusion_reason=excl_reason,
         game_id=game_id, entry_type=room.get("entry_type", QUICK_ENTRY),
         player_count=2,
         ai_present=is_ai, ai_count=1 if is_ai else 0,
@@ -1796,7 +1937,8 @@ def _save_online_game(room, guess, correct):
                 game_id, turn, ANSWERER_KEY, "answer", h["text"],
                 reply_to=last_qid,
                 compose_time_ms=h.get("compose_time_ms"),
-                displayed_delay_ms=h.get("displayed_delay_ms"))
+                displayed_delay_ms=h.get("displayed_delay_ms"),
+                generation_error=h.get("generation_error"))
     room["saved"] = True
 
 
