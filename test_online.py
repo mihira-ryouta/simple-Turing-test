@@ -20,6 +20,7 @@ test_online.py ― アップグレード版の自動テスト。
 実行: python test_online.py
 """
 
+import json
 import os
 import time
 
@@ -85,6 +86,55 @@ def db_row(sql, args=()):
 def db_rows(sql, args=()):
     with db._conn() as conn:
         return conn.execute(sql, args).fetchall()
+
+
+_buf = {}
+
+
+def wait_ev(client, event, timeout=5.0):
+    """wait_for と違い、同時に届いた他のイベントを捨てずに取っておく。"""
+    q = _buf.setdefault(id(client), [])
+    deadline = time.time() + timeout
+    while True:
+        for pkt in client.get_received():
+            q.append((pkt["name"], pkt["args"][0] if pkt["args"] else {}))
+        for i, (name, arg) in enumerate(q):
+            if name == event:
+                del q[i]
+                return arg
+        if time.time() > deadline:
+            return None
+        time.sleep(0.05)
+
+
+def new_consent():
+    """同意画面で両方にチェックして同意した、のと同じ同意IDを1つ作る。"""
+    r = app.test_client().post("/consent", json={
+        "age_confirmed": True, "terms_agreed": True,
+        "consent_version": app_module.CONSENT_VERSION})
+    return r.get_json()["consent_id"]
+
+
+def host_private(client, password, mode):
+    """ホストが1対1の部屋を作り、招待トークンを返す。"""
+    client.emit("create_private", {"password": password, "mode": mode,
+                                   "consent_id": new_consent()})
+    inv = wait_ev(client, "invite_created", 2)
+    return inv["token"] if inv else None
+
+
+def host_group(client, password, **cfg):
+    """ホストがグループ部屋を作り、(ロビー, 招待トークン) を返す。"""
+    client.emit("create_group", {"password": password,
+                                 "consent_id": new_consent(), **cfg})
+    lb = wait_ev(client, "group_lobby", 2)
+    inv = wait_ev(client, "invite_created", 2)
+    return lb, (inv["token"] if inv else None)
+
+
+def guest_join(client, token, password):
+    client.emit("join_private", {"token": token, "password": password,
+                                 "consent_id": new_consent()})
 
 
 # ============================================================
@@ -211,25 +261,23 @@ c4.disconnect()
 print("5. プライベートマッチ (humanモード)")
 h1 = socketio.test_client(app)
 g1 = socketio.test_client(app)
-h1.emit("create_private", {"key": "neko123", "mode": "human"})
-created = wait_for(h1, "private_created", 2)
-check("private_created 受信", created is not None and created["key"] == "neko123")
+tok5 = host_private(h1, "neko123", "human")
+check("invite_created 受信 (招待トークン)", tok5 is not None and len(tok5) >= 22)
 
 # 誤った合言葉では入れない
 bad = socketio.test_client(app)
-bad.emit("join_private", {"key": "inu999"})
+guest_join(bad, tok5, "inu999")
 err = wait_for(bad, "private_error", 2)
-check("誤合言葉は private_error", err is not None)
+check("誤合言葉は private_error", err is not None and err.get("retry") is True)
 bad.disconnect()
 
-# 同じ合言葉の二重作成は拒否
-dup = socketio.test_client(app)
-dup.emit("create_private", {"key": "neko123", "mode": "human"})
-err2 = wait_for(dup, "private_error", 2)
-check("合言葉の重複作成は拒否", err2 is not None)
-dup.disconnect()
+# 存在しないトークンでは入れない
+bad2 = socketio.test_client(app)
+guest_join(bad2, "nonexistent-token", "neko123")
+check("無効なトークンは private_error", wait_for(bad2, "private_error", 2) is not None)
+bad2.disconnect()
 
-g1.emit("join_private", {"key": "neko123"})
+guest_join(g1, tok5, "neko123")
 mh = wait_for(h1, "match_found", 2)
 mg = wait_for(g1, "match_found", 2)
 check("両者に match_found", mh is not None and mg is not None)
@@ -258,9 +306,8 @@ print("6. プライベートマッチ (shuffleモード・AI側)")
 app_module.PRIVATE_SHUFFLE_AI_P = 1.0  # 必ずAIを引かせる
 h2 = socketio.test_client(app)
 g2 = socketio.test_client(app)
-h2.emit("create_private", {"key": "tori77", "mode": "shuffle"})
-wait_for(h2, "private_created", 2)
-g2.emit("join_private", {"key": "tori77"})
+tok6 = host_private(h2, "tori77", "shuffle")
+guest_join(g2, tok6, "tori77")
 mh2 = wait_for(h2, "match_found", 2)
 mg2 = wait_for(g2, "match_found", 2)
 check("ホストは観戦者", mh2 is not None and mh2["role"] == "spectator")
@@ -292,9 +339,8 @@ print("7. プライベートマッチ (shuffleモード・人間側)")
 app_module.PRIVATE_SHUFFLE_AI_P = 0.0  # 必ずホスト(人間)を引かせる
 h3 = socketio.test_client(app)
 g3 = socketio.test_client(app)
-h3.emit("create_private", {"key": "kuma5", "mode": "shuffle"})
-wait_for(h3, "private_created", 2)
-g3.emit("join_private", {"key": "kuma5"})
+tok7 = host_private(h3, "kuma5", "shuffle")
+guest_join(g3, tok7, "kuma5")
 mh3 = wait_for(h3, "match_found", 2)
 mg3 = wait_for(g3, "match_found", 2)
 check("ホストは回答者", mh3 is not None and mh3["role"] == "answerer")
@@ -311,14 +357,13 @@ print("8. グループ戦 (人間3 + AI1 + AIのふり1・配役あり)")
 gh = socketio.test_client(app)   # ホスト
 ga = socketio.test_client(app)   # ゲスト1
 gb = socketio.test_client(app)   # ゲスト2
-gh.emit("create_group", {"key": "mura8", "humans": 3, "ai_count": 1,
-                         "human_as_ai": 1, "roleplay": True})
-lb = wait_for(gh, "group_lobby", 2)
+lb, tok8 = host_group(gh, "mura8", humans=3, ai_count=1, human_as_ai=1,
+                      roleplay=True)
 check("ロビー作成 (1/3)", lb is not None and lb["joined"] == 1)
-ga.emit("join_private", {"key": "mura8"})
+guest_join(ga, tok8, "mura8")
 lb2 = wait_for(gh, "group_lobby", 2)
 check("ロビー更新 (2/3)", lb2 is not None and lb2["joined"] == 2)
-gb.emit("join_private", {"key": "mura8"})
+guest_join(gb, tok8, "mura8")
 time.sleep(0.3)
 
 clients = {"host": gh, "a": ga, "b": gb}
@@ -387,39 +432,21 @@ gh.disconnect(); ga.disconnect(); gb.disconnect()
 # ============================================================
 print("9. グループ戦の異常系")
 e1 = socketio.test_client(app)
-e1.emit("create_group", {"key": "solo", "humans": 2, "ai_count": 0,
-                         "human_as_ai": 0, "roleplay": False})
-wait_for(e1, "group_lobby", 2)
-e1.emit("start_group", {"key": "solo"})
+lb9, _ = host_group(e1, "solo", humans=2, ai_count=0, human_as_ai=0,
+                    roleplay=False)
+e1.emit("start_group", {"key": lb9["key"]})
 err_solo = wait_for(e1, "private_error", 2)
 check("1人では開始不可", err_solo is not None)
 e2 = socketio.test_client(app)
-e2.emit("create_group", {"key": "solo", "humans": 2, "ai_count": 1,
+e2.emit("create_group", {"password": "solo", "humans": 2, "ai_count": 1,
                          "human_as_ai": 0})
 errd = wait_for(e2, "private_error", 2)
-check("グループでも合言葉の重複は拒否", errd is not None)
+check("同意なしではグループ部屋を作れない",
+      errd is not None and errd.get("need_consent") is True)
 e1.disconnect(); e2.disconnect()
 
 # ============================================================
 print("10. チャット戦 (人間3 + AI1 + AIのふり1・お題案あり・締切で下書き自動投稿)")
-_buf = {}
-
-
-def wait_ev(client, event, timeout=5.0):
-    """wait_for と違い、同時に届いた他のイベントを捨てずに取っておく。"""
-    q = _buf.setdefault(id(client), [])
-    deadline = time.time() + timeout
-    while True:
-        for pkt in client.get_received():
-            q.append((pkt["name"], pkt["args"][0] if pkt["args"] else {}))
-        for i, (name, arg) in enumerate(q):
-            if name == event:
-                del q[i]
-                return arg
-        if time.time() > deadline:
-            return None
-        time.sleep(0.05)
-
 
 # テスト用に2秒の締切を許可する (本番の選択肢は30秒〜)
 app_module.CHAT_DEADLINE_CHOICES_S = (2,) + app_module.CHAT_DEADLINE_CHOICES_S
@@ -427,13 +454,12 @@ ch = socketio.test_client(app)
 ca = socketio.test_client(app)
 cb = socketio.test_client(app)
 chats = {"host": ch, "a": ca, "b": cb}
-ch.emit("create_group", {"key": "chat10", "game": "chat", "humans": 3,
-                         "ai_count": 1, "human_as_ai": 1, "rounds": 3,
-                         "deadline_s": 2, "char_limit": 40,
-                         "topic_source": "submitted"})
-check("チャット部屋のロビー作成", wait_ev(ch, "group_lobby", 2) is not None)
-ca.emit("join_private", {"key": "chat10"})
-cb.emit("join_private", {"key": "chat10"})
+lb10, tok10 = host_group(ch, "chat10", game="chat", humans=3, ai_count=1,
+                         human_as_ai=1, rounds=3, deadline_s=2, char_limit=40,
+                         topic_source="submitted")
+check("チャット部屋のロビー作成", lb10 is not None and tok10 is not None)
+guest_join(ca, tok10, "chat10")
+guest_join(cb, tok10, "chat10")
 cs = {n: wait_ev(c, "chat_started", 3) for n, c in chats.items()}
 check("全員に chat_started", all(cs.values()))
 check("参加者は4人 (人間3+AI1)", len(cs["host"]["aliases"]) == 4)
@@ -692,7 +718,487 @@ check("シングル: 正体を聞く質問は restore=True",
       rs.status_code == 400 and rs.get_json()["restore"] is True)
 rs = sc.post("/ask", json={"question": "趣味は？"})
 check("シングル: 通常の質問は通る", rs.status_code == 200)
+
+# ============================================================
+print("17. 変更2: パネル戦の一斉表示 (人間2 + AI2・制限1秒)")
+# テスト用に1秒の制限時間を許可する (本番の選択肢は30秒〜)
+app_module.TURN_TIME_LIMIT_CHOICES_S = (1,) + app_module.TURN_TIME_LIMIT_CHOICES_S
+app_module.P_AI_TIMEOUT = 0.0
+LIMIT = 1
+t1 = socketio.test_client(app)
+t2 = socketio.test_client(app)
+bad_cfg = socketio.test_client(app)
+bad_cfg.emit("create_group", {"password": "bad17", "humans": 2, "ai_count": 1,
+                              "reveal_mode": "timed_reveal", "turn_time_limit": 7,
+                              "consent_id": new_consent()})
+check("選択肢にない制限時間は拒否", wait_ev(bad_cfg, "private_error", 2) is not None)
+bad_cfg.disconnect()
+_, tok17 = host_group(t1, "ichi17", humans=2, ai_count=2, human_as_ai=0,
+                      reveal_mode="timed_reveal", turn_time_limit=LIMIT)
+guest_join(t2, tok17, "ichi17")
+st = {"t1": wait_ev(t1, "group_started", 3), "t2": wait_ev(t2, "group_started", 3)}
+check("group_started に表示方法と制限時間",
+      all(s and s["reveal_mode"] == "timed_reveal" and s["turn_time_limit"] == LIMIT
+          for s in st.values()))
+jc, ac = (t1, t2) if st["t1"]["role"] == "judge" else (t2, t1)
+ans_alias = st["t2" if jc is t1 else "t1"]["alias"]
+room17 = next(r for r in app_module._rooms.values()
+              if r.get("group") and r["game_id"] and r["reveal_mode"] == "timed_reveal"
+              and not r["saved"])
+
+
+def timed_turn(n, human_answers=True, expect_ai_timeout=False):
+    """1ターン回して (reveal, 経過秒, 判定者が締切前に受けたイベント名) を返す。"""
+    t0 = time.time()
+    jc.emit("submit_group_question", {"text": f"一斉質問{n}", "compose_time_ms": 1000})
+    q = wait_ev(ac, "group_question", 2)
+    assert q is not None and q["deadline_ms"] == LIMIT * 1000
+    if human_answers:
+        ac.emit("submit_group_answer", {"text": f"人間の回答{n}", "compose_time_ms": 500})
+        assert wait_ev(ac, "group_answer_accepted", 1) is not None
+    early = []
+    rv = None
+    while time.time() - t0 < LIMIT + 2:
+        for pkt in jc.get_received():
+            _buf.setdefault(id(jc), []).append(
+                (pkt["name"], pkt["args"][0] if pkt["args"] else {}))
+        for i, (name, arg) in enumerate(_buf.get(id(jc), [])):
+            if name == "group_reveal":
+                rv = arg
+                del _buf[id(jc)][i]
+                break
+            early.append(name)
+        if rv:
+            break
+        time.sleep(0.02)
+    elapsed = time.time() - t0
+    wait_ev(jc, "group_turn_complete", 2)
+    return rv, elapsed, early
+
+
+rv1, el1, early1 = timed_turn(1)
+check("受け入れ条件: AIが即答でも表示は制限時間の終了時刻 (±0.3秒)",
+      rv1 is not None and LIMIT - 0.05 <= el1 <= LIMIT + 0.3)
+check("締切前に判定者へ回答・途中経過が送られない",
+      "group_answer" not in early1 and "group_reveal" not in early1)
+check("全員分 (人間1 + AI2) が一斉に表示", rv1 and len(rv1["answers"]) == 3)
+check("時間切れなし", rv1 and all(a["text"] != "（時間切れ）" for a in rv1["answers"]))
+closed = wait_ev(ac, "group_turn_closed", 2)
+check("回答者にも締切が届く (時間切れではない)",
+      closed is not None and closed["timed_out"] is False)
+
+rv2, el2, _ = timed_turn(2, human_answers=False)
+mine2 = next(a for a in rv2["answers"] if a["alias"] == ans_alias)
+check("未提出の人間は（時間切れ）", mine2["text"] == "（時間切れ）")
+closed2 = wait_ev(ac, "group_turn_closed", 2)
+check("回答者に時間切れが伝わる", closed2 is not None and closed2["timed_out"] is True)
+ac.emit("submit_group_answer", {"text": "遅れた回答", "compose_time_ms": 500})
+check("締切後の回答は group_answer_late", wait_ev(ac, "group_answer_late", 2) is not None)
+
+room17["p_ai_timeout"] = 1.0   # このターンだけAIに必ず時間切れを起こさせる
+rv3, _, _ = timed_turn(3)
+ai_texts3 = [a["text"] for a in rv3["answers"] if a["alias"] != ans_alias]
+check("P_AI_TIMEOUT でAIも同じ（時間切れ）表示",
+      ai_texts3 == ["（時間切れ）", "（時間切れ）"])
+room17["p_ai_timeout"] = 0.0
+
+# 締切前の次の質問は受け付けない
+jc.emit("submit_group_question", {"text": "一斉質問4", "compose_time_ms": 1000})
+wait_ev(ac, "group_question", 2)
+ac.emit("submit_group_answer", {"text": "人間の回答4", "compose_time_ms": 500})
+time.sleep(0.2)
+jc.emit("submit_group_question", {"text": "割り込み質問", "compose_time_ms": 1000})
+time.sleep(0.2)
+check("締切前は全員回答済みでも次の質問に進めない", room17["turn"] == 4)
+wait_ev(jc, "group_reveal", LIMIT + 2)
+wait_ev(jc, "group_turn_complete", 2)
+rv5, _, _ = timed_turn(5)
+tc5 = room17["closed_turn"] == 5
+check("5ターン完走", tc5 and rv5 is not None)
+
+jc.emit("submit_group_judgement",
+        {"labels": {a: "human" for a in st["t1" if jc is t1 else "t2"]["aliases"]}})
+rj17 = wait_ev(jc, "group_result", 3)
+g17 = db_row("SELECT * FROM games WHERE game_id=?", (rj17["game_id"],))
+check("games.reveal_mode='timed_reveal'", g17["reveal_mode"] == "timed_reveal")
+check("games.turn_time_limit 記録", g17["turn_time_limit"] == LIMIT)
+check("games.p_ai_timeout 記録", g17["p_ai_timeout"] == 0.0)
+check("一斉表示では遅延モデルを使わない (delay_model_version なし)",
+      g17["delay_model_version"] is None)
+a17 = db_rows("SELECT * FROM messages WHERE game_id=? AND kind='answer'",
+              (rj17["game_id"],))
+check("回答は 5ターン × 3人 = 15件", len(a17) == 15)
+check("messages.timed_out が全回答に 0/1 で入る",
+      all(m["timed_out"] in (0, 1) for m in a17))
+check("時間切れ3件 (人間1 + AI強制2)", sum(m["timed_out"] for m in a17) == 3)
+check("timeout_forced=1 はAIの2件だけ",
+      sum(m["timeout_forced"] for m in a17) == 2
+      and all(m["speaker_id"] != "p_" + ans_alias
+              for m in a17 if m["timeout_forced"]))
+check("時間切れの char_count は0",
+      all(m["char_count"] == 0 for m in a17 if m["timed_out"]))
+check("一斉表示では displayed_delay_ms を入れない",
+      all(m["displayed_delay_ms"] is None for m in a17))
+check("遅れた回答は保存されない",
+      all(m["content"] != "遅れた回答" for m in a17))
+t1.disconnect(); t2.disconnect()
+check("従来のパネル戦は reveal_mode='as_ready'",
+      db_row("SELECT reveal_mode FROM games WHERE game_id=?",
+             (rj["game_id"],))["reveal_mode"] == "as_ready")
+check("1対1は reveal_mode='as_ready'、チャットは 'chat_round'",
+      g5["game_id"] and db_row("SELECT reveal_mode FROM games WHERE game_id=?",
+                               (gid5,))["reveal_mode"] == "as_ready"
+      and db_row("SELECT reveal_mode FROM games WHERE game_id=?",
+                 (gid,))["reveal_mode"] == "chat_round")
+
+# ============================================================
+print("18. 変更3: 同意 (年齢確認・規約・版・Cookie)")
+V = app_module.CONSENT_VERSION
+hc3 = app.test_client()
+r = hc3.post("/consent", json={"age_confirmed": False, "terms_agreed": True,
+                               "consent_version": V})
+check("年齢未確認では同意できない (400)", r.status_code == 400)
+r = hc3.post("/consent", json={"age_confirmed": True, "terms_agreed": False,
+                               "consent_version": V})
+check("規約に同意しないと同意できない (400)", r.status_code == 400)
+r = hc3.post("/consent", json={"age_confirmed": True, "terms_agreed": True,
+                               "consent_version": "v0-old"})
+check("古い版の画面からの同意は400 (読み直し)", r.status_code == 400)
+check("ここまでで同意済みにはならない",
+      hc3.get("/consent/status").get_json()["consented"] is False)
+r = hc3.post("/consent", json={"age_confirmed": True, "terms_agreed": True,
+                               "consent_version": V})
+cid3 = r.get_json()["consent_id"]
+check("両方チェックで同意できる", r.status_code == 200 and len(cid3) >= 22)
+row = db_row("SELECT * FROM consents WHERE consent_id=?", (cid3,))
+check("consents に版・本文ハッシュ・年齢・同意を記録",
+      row["consent_version"] == V and row["text_hash"] == app_module.CONSENT_TEXT_HASH
+      and row["age_confirmed"] == 1 and row["terms_agreed"] == 1
+      and row["consented_at"])
+st3 = hc3.get("/consent/status").get_json()
+check("Cookie で2回目は同意済み (同意画面を出さない)",
+      st3["consented"] is True and st3["consent_id"] == cid3)
+check("別のブラウザ (Cookieなし) は未同意",
+      app.test_client().get("/consent/status").get_json()["consented"] is False)
+app_module.CONSENT_VERSION = "v-next"
+check("規約の版を上げると同意画面がまた出る",
+      hc3.get("/consent/status").get_json()["consented"] is False)
+app_module.CONSENT_VERSION = V
+n_consents = len(db_rows("SELECT * FROM consents"))
+hc3.get("/consent/status")
+check("同意画面を省いてもDBの同意行は増えない",
+      len(db_rows("SELECT * FROM consents")) == n_consents)
+check("規約ページの本文はランディングと同じファイル",
+      "個人情報を書き込まないでください" in hc3.get("/").get_data(as_text=True))
+
+# ============================================================
+print("19. 変更3: 招待リンク (受け入れ条件: 期限切れ・同意なし・年齢未確認)")
+p1 = socketio.test_client(app)
+tok19 = host_private(p1, "sakura", "human")
+check("/join/<token> が開ける (トークンが埋め込まれる)",
+      tok19 in hc3.get("/join/" + tok19).get_data(as_text=True))
+
+
+def _join_page_invalid(tok):
+    """無効なリンクのページ: トークンを埋め込まず、理由 (INVITE_ERROR) を埋め込む。"""
+    html = hc3.get("/join/" + tok).get_data(as_text=True)
+    return 'const INVITE_TOKEN = "";' in html and 'const INVITE_ERROR = "";' not in html
+
+
+check("/join/<無効> は理由を表示", _join_page_invalid("xxxx"))
+inv_row = db_row("SELECT * FROM invite_tokens WHERE token_hash=?",
+                 (app_module._token_hash(tok19),))
+check("DBにはトークン本体でなくハッシュだけ",
+      inv_row is not None and tok19 not in str(dict(inv_row)))
+
+# (1) 同意なし
+x1 = socketio.test_client(app)
+x1.emit("join_private", {"token": tok19, "password": "sakura"})
+e = wait_for(x1, "private_error", 2)
+check("同意なしでは参加できない", e is not None and e.get("need_consent") is True)
+x1.emit("join_private", {"token": tok19, "password": "sakura",
+                         "consent_id": "fake-id"})
+e = wait_for(x1, "private_error", 2)
+check("でたらめな同意IDでは参加できない", e is not None and e.get("need_consent") is True)
+# (2) 年齢未確認 (年齢チェックなしの同意行があっても通らない)
+db.save_consent("no-age-id", V, app_module.CONSENT_TEXT_HASH,
+                age_confirmed=False, terms_agreed=True)
+x1.emit("join_private", {"token": tok19, "password": "sakura",
+                         "consent_id": "no-age-id"})
+e = wait_for(x1, "private_error", 2)
+check("年齢未確認では参加できない", e is not None and e.get("need_consent") is True)
+x1.disconnect()
+check("参加できなかったのでゲームは始まっていない", wait_for(p1, "match_found", 0.5) is None)
+# (3) 期限切れ
+app_module._invites[tok19]["expires_at"] = time.time() - 1
+x2 = socketio.test_client(app)
+guest_join(x2, tok19, "sakura")
+e = wait_for(x2, "private_error", 2)
+check("期限切れのトークンでは参加できない", e is not None and "期限" in e["msg"])
+check("/join/<期限切れ> も理由を表示", _join_page_invalid(tok19))
+# 再発行: 新しいリンクで入れる。古いリンクは無効 (DBに revoked_at)
+p1.emit("reissue_invite", {})
+tok19b = wait_for(p1, "invite_created", 2)["token"]
+check("再発行で新しいトークン", tok19b != tok19)
+check("古いトークンは revoked_at が入る",
+      db_row("SELECT revoked_at FROM invite_tokens WHERE token_hash=?",
+             (app_module._token_hash(tok19),))["revoked_at"] is not None)
+guest_join(x2, tok19b, "sakura")
+m19 = wait_for(x2, "match_found", 2)
+check("再発行したリンクで参加できる", m19 is not None)
+gid19 = next(r["game_id"] for r in app_module._rooms.values()
+             if x2.eio_sid and r.get("entry_type") == "private"
+             and not r.get("saved") and r.get("assignment_mode") == "private_human"
+             and r["turn"] == 0)
+links = db_rows("SELECT * FROM consent_links WHERE game_id=? ORDER BY role", (gid19,))
+check("開始時に consent_links がホスト・ゲストの2行",
+      sorted(l["role"] for l in links) == ["guest", "host"]
+      and sorted(l["player_id"] for l in links) == ["p_answerer", "p_asker"])
+check("consent_links の同意IDは有効な同意",
+      all(db.consent_valid(l["consent_id"], V) for l in links))
+iv = db_row("SELECT * FROM invite_tokens WHERE token_hash=?",
+            (app_module._token_hash(tok19b),))
+check("invite_tokens に使用回数とゲームID", iv["use_count"] == 1 and iv["game_id"] == gid19)
+p1.disconnect(); x2.disconnect()
+
+# 合言葉の間違い回数の上限
+p2 = socketio.test_client(app)
+tok_pw = host_private(p2, "momo", "human")
+x3 = socketio.test_client(app)
+for _ in range(app_module.JOIN_MAX_PW_TRIES):
+    guest_join(x3, tok_pw, "ちがう")
+    wait_for(x3, "private_error", 2)
+guest_join(x3, tok_pw, "momo")
+e = wait_for(x3, "private_error", 2)
+check("合言葉を上限回数まちがえると正しくても入れない",
+      e is not None and "上限" in e["msg"])
+p2.disconnect(); x3.disconnect()
+
+# 同意なしではホストも部屋を作れない
+p3 = socketio.test_client(app)
+p3.emit("create_private", {"password": "aa", "mode": "human"})
+e = wait_for(p3, "private_error", 2)
+check("同意なしではホストも部屋を作れない", e is not None and e.get("need_consent") is True)
+p3.disconnect()
+
+# ============================================================
+print("20. 変更3: 待機中の入り直し・入った後の期限切れ")
+gh20 = socketio.test_client(app)
+ga20 = socketio.test_client(app)
+lb20, tok20 = host_group(gh20, "kaki", humans=3, ai_count=0, human_as_ai=0)
+guest_join(ga20, tok20, "kaki")
+check("ゲストがロビーへ (2/3)", wait_ev(gh20, "group_lobby", 2)["joined"] == 2)
+ga20.disconnect()     # 充電切れ
+check("抜けるとロビーは 1/3", wait_ev(gh20, "group_lobby", 2)["joined"] == 1)
+gh20.emit("reissue_invite", {})
+tok20b = wait_ev(gh20, "invite_created", 2)["token"]
+ga20b = socketio.test_client(app)
+guest_join(ga20b, tok20b, "kaki")
+check("新しいリンクで待機中に入り直せる", wait_ev(gh20, "group_lobby", 2)["joined"] == 2)
+app_module._invites[tok20b]["expires_at"] = time.time() - 1   # 入った後に期限切れ
+gb20 = socketio.test_client(app)
+guest_join(gb20, tok20b, "kaki")
+check("期限切れ後の新規参加は不可", wait_for(gb20, "private_error", 2) is not None)
+gh20.emit("start_group", {"key": lb20["key"]})
+s20 = wait_ev(ga20b, "group_started", 3)
+check("入った後は期限が切れても追い出されず開始できる", s20 is not None)
+room20 = next(r for r in app_module._rooms.values()
+              if r.get("group") and not r["saved"] and r["turn"] == 0
+              and r["reveal_mode"] == "as_ready")
+l20 = db_rows("SELECT * FROM consent_links WHERE game_id=?", (room20["game_id"],))
+expected20 = {"p_judge"} | {"p_" + p["alias"] for p in room20["panel"]}
+check("グループの consent_links は参加者全員分 (ホスト1 + ゲスト1)",
+      len(l20) == 2 and sorted(l["role"] for l in l20) == ["guest", "host"]
+      and {l["player_id"] for l in l20} == expected20)
+gh20.disconnect(); ga20b.disconnect(); gb20.disconnect()
+
+ex3 = db.build_export()
+check("書き出しに consents / consent_links / invite_tokens",
+      all(t in ex3 and ex3["summary"]["counts"][t] > 0
+          for t in ("consents", "consent_links", "invite_tokens")))
 os.remove(_ng_tmp.name)
+
+# ============================================================
+print("21. 変更4: 他の回答者の回答の表示・非表示")
+PEER_EVENTS = {"group_peer_answers", "group_answer", "group_reveal", "answer"}
+
+
+def collect(client):
+    """これまでに届いた全イベントを (名前, 引数) のリストで返す (バッファも空にする)。"""
+    q = _buf.setdefault(id(client), [])
+    for pkt in client.get_received():
+        q.append((pkt["name"], pkt["args"][0] if pkt["args"] else {}))
+    out = list(q)
+    q.clear()
+    return out
+
+
+def payload_has(events, needle):
+    return any(needle in json.dumps(arg, ensure_ascii=False) for _, arg in events)
+
+
+# (1) クイック (人間対人間): 回答者には質問以外の発言が一切届かない
+q1 = socketio.test_client(app)
+q2 = socketio.test_client(app)
+q1.emit("join_quick", {"force": "human"})
+time.sleep(0.2)
+q2.emit("join_quick", {"force": "human"})
+mq1 = wait_ev(q1, "match_found", 2)
+mq2 = wait_ev(q2, "match_found", 2)
+qa, qr = (q1, q2) if mq1["role"] == "asker" else (q2, q1)
+ans_events = []
+for turn in range(app_module.MAX_TURNS):
+    qa.emit("submit_question", {"text": f"クイック質問{turn+1}", "compose_time_ms": 1000})
+    assert wait_ev(qr, "question", 2) is not None
+    qr.emit("submit_answer", {"text": f"クイック回答MARK{turn+1}", "compose_time_ms": 1000})
+    assert wait_ev(qa, "answer", 2) is not None
+    ans_events += collect(qr)
+qa.emit("submit_judge", {"guess": "human"})
+rq = wait_ev(qa, "result", 2)
+time.sleep(0.2)
+ans_events += collect(qr)
+names = {n for n, _ in ans_events}
+check("受け入れ条件: クイックの回答者に回答系イベントが1件も届かない",
+      not (names & PEER_EVENTS))
+check("クイックの回答者に届くイベントは想定内のみ "
+      f"({sorted(names)})",
+      names <= {"waiting", "match_found", "question", "turn_update", "result",
+                "opponent_left"})
+check("クイックの回答者への payload に回答文が含まれない",
+      not payload_has(ans_events, "クイック回答MARK"))
+check("games.answers_visible=0 (クイック)",
+      db_row("SELECT answers_visible FROM games WHERE game_id=?",
+             (rq["game_id"],))["answers_visible"] == 0)
+q1.disconnect(); q2.disconnect()
+
+
+def panel_game(pw, visible, turns=app_module.MAX_TURNS, **extra):
+    """人間回答者2 + AI1 のパネル戦を回し、(判定結果, 回答者ごとの全イベント, alias) を返す。"""
+    h = socketio.test_client(app)
+    x = socketio.test_client(app)
+    y = socketio.test_client(app)
+    cfg = dict(humans=3, ai_count=1, human_as_ai=0, roleplay=False, **extra)
+    if visible is not None:
+        cfg["answers_visible"] = visible
+    _, tok = host_group(h, pw, **cfg)
+    guest_join(x, tok, pw)
+    guest_join(y, tok, pw)
+    cs = {"h": h, "x": x, "y": y}
+    st = {k: wait_ev(c, "group_started", 3) for k, c in cs.items()}
+    jk = next(k for k, s in st.items() if s["role"] == "judge")
+    aks = [k for k in cs if k != jk]
+    evs = {k: [] for k in aks}
+    early_ok = True
+    for t in range(turns):
+        cs[jk].emit("submit_group_question", {"text": f"P質問{t+1}", "compose_time_ms": 1000})
+        for k in aks:
+            assert wait_ev(cs[k], "group_question", 3) is not None
+        # 1人目だけ回答した時点では、まだ誰にも他人の回答が届いてはいけない
+        cs[aks[0]].emit("submit_group_answer",
+                        {"text": f"{st[aks[0]]['alias']}のMARK{t+1}", "compose_time_ms": 500})
+        time.sleep(0.3)
+        for k in aks:
+            got = collect(cs[k])
+            evs[k] += got
+            if any(n == "group_peer_answers" for n, _ in got):
+                early_ok = False
+        cs[aks[1]].emit("submit_group_answer",
+                        {"text": f"{st[aks[1]]['alias']}のMARK{t+1}", "compose_time_ms": 500})
+        assert wait_ev(cs[jk], "group_turn_complete", 6) is not None
+        time.sleep(0.2)
+        for k in aks:
+            evs[k] += collect(cs[k])
+    res = None
+    if turns == app_module.MAX_TURNS:
+        cs[jk].emit("submit_group_judgement",
+                    {"labels": {a: "human" for a in st[jk]["aliases"]}})
+        res = wait_ev(cs[jk], "group_result", 3)
+    for c in cs.values():
+        c.disconnect()
+    return res, evs, {k: st[k]["alias"] for k in aks}, st, early_ok
+
+
+# (2) パネル戦・既定 (指定なし) = 見せない
+res_h, evs_h, al_h, st_h, _ = panel_game("vis21a", None)
+check("既定では group_started の answers_visible が False",
+      all(s["answers_visible"] is False for s in st_h.values()))
+check("見せない: 回答者に回答系イベントが1件も届かない",
+      all(not ({n for n, _ in e} & PEER_EVENTS) for e in evs_h.values()))
+check("見せない: 回答者への payload に他人の回答文が含まれない",
+      all(not payload_has(e, f"{al_h[o]}のMARK")
+          for k, e in evs_h.items() for o in al_h if o != k))
+check("games.answers_visible=0 (パネル・見せない)",
+      db_row("SELECT answers_visible FROM games WHERE game_id=?",
+             (res_h["game_id"],))["answers_visible"] == 0)
+
+# (3) 真偽値以外 ("yes" 等) は見せない扱い
+_, evs_s, _, st_s, _ = panel_game("vis21b", "yes", turns=1)
+check("answers_visible に真偽値以外 → 見せない",
+      all(s["answers_visible"] is False for s in st_s.values())
+      and all(not any(n == "group_peer_answers" for n, _ in e) for e in evs_s.values()))
+
+# (4) パネル戦・見せる (書けた人から)
+res_v, evs_v, al_v, st_v, early_v = panel_game("vis21c", True)
+check("見せる: group_started の answers_visible が True",
+      all(s["answers_visible"] is True for s in st_v.values()))
+check("見せる: ターンが締まる前には届かない", early_v)
+peer_ok = True
+for k, e in evs_v.items():
+    peers = [a for n, a in e if n == "group_peer_answers"]
+    if [p["turn"] for p in peers] != list(range(1, app_module.MAX_TURNS + 1)):
+        peer_ok = False
+        continue
+    for p in peers:
+        aliases_in = [a["alias"] for a in p["answers"]]
+        # 自分は含まず、もう1人の人間 + AI の2件
+        if al_v[k] in aliases_in or len(aliases_in) != 2:
+            peer_ok = False
+check("見せる: 各ターン締め後に自分以外 (人間1 + AI1) の回答が届く", peer_ok)
+other = {k: next(o for o in al_v if o != k) for k in al_v}
+check("見せる: 他の回答者の回答文が届いている",
+      all(payload_has(e, f"{al_v[other[k]]}のMARK") for k, e in evs_v.items()))
+check("見せる: 判定者向けの group_answer/group_reveal は回答者に届かない",
+      all(not ({n for n, _ in e} & {"group_answer", "group_reveal", "answer"})
+          for e in evs_v.values()))
+check("games.answers_visible=1 (パネル・見せる)",
+      db_row("SELECT answers_visible FROM games WHERE game_id=?",
+             (res_v["game_id"],))["answers_visible"] == 1)
+
+# (5) パネル戦・見せる (一斉表示): 締切 (group_turn_closed) の後にだけ届く
+_, evs_t, al_t, _, early_t = panel_game("vis21d", True, turns=1,
+                                        reveal_mode="timed_reveal",
+                                        turn_time_limit=LIMIT)
+order_ok = True
+for k, e in evs_t.items():
+    ns = [n for n, _ in e]
+    if "group_peer_answers" not in ns or "group_turn_closed" not in ns \
+            or ns.index("group_peer_answers") < ns.index("group_turn_closed"):
+        order_ok = False
+check("一斉表示+見せる: 締切前には届かず、締切後に届く", early_t and order_ok)
+
+# (6) その他のモードの記録
+c21 = socketio.test_client(app)
+c21.emit("join_quick", {"force": "ai"})
+wait_ev(c21, "match_found", 2)
+for t in range(app_module.MAX_TURNS):
+    c21.emit("submit_question", {"text": f"AI戦{t+1}", "compose_time_ms": 1000})
+    wait_ev(c21, "answer", 5)
+c21.emit("submit_judge", {"guess": "ai"})
+r21 = wait_ev(c21, "result", 2)
+check("games.answers_visible=0 (クイックAI戦)",
+      db_row("SELECT answers_visible FROM games WHERE game_id=?",
+             (r21["game_id"],))["answers_visible"] == 0)
+c21.disconnect()
+check("games.answers_visible=1 (チャット戦)",
+      db_row("SELECT answers_visible FROM games WHERE game_id=?",
+             (gid,))["answers_visible"] == 1)
+check("games.answers_visible=0 (1対1プライベート)",
+      db_row("SELECT answers_visible FROM games WHERE game_id=?",
+             (rp["game_id"],))["answers_visible"] == 0)
+sc.post("/judge", json={"guess": "ai"})
+srows = db_rows("SELECT answers_visible FROM games WHERE entry_type='single'")
+check("games.answers_visible=0 (シングル)",
+      len(srows) >= 1 and all(r["answers_visible"] == 0 for r in srows))
 
 # ============================================================
 print()

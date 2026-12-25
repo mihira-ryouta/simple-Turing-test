@@ -27,13 +27,17 @@
   プロトタイプの直接割当: http://127.0.0.1:5000/?force=ai または ?force=human
 """
 
+import hashlib
+import hmac
 import json
 import os
 import random
 import re
+import secrets
 import threading
 import time
 import uuid
+from datetime import datetime, timedelta, timezone
 
 from flask import Flask, render_template, request, jsonify, session
 from flask_socketio import SocketIO, emit
@@ -46,6 +50,17 @@ import ng_store
 app = Flask(__name__)
 # デプロイ時は環境変数 SECRET_KEY を必ず設定する (Renderなら generateValue で自動生成)
 app.secret_key = os.environ.get("SECRET_KEY", "dev-secret-change-me")
+
+# --- 変更3: 同意 (規約の版管理 + Cookie) ---
+#   規約本文は templates/consent/<版>.html。本文を変えたら新しいファイルを作り、
+#   ここの版を上げる (古い版のファイルは消さない)。版が変わると同意画面が再び出る。
+CONSENT_VERSION = "v1"
+CONSENT_TEMPLATE = f"consent/{CONSENT_VERSION}.html"
+CONSENT_COOKIE_DAYS = 180   # 同意済みの印を Cookie に残す日数 (その間は同意画面を省く)
+with open(os.path.join(app.root_path, "templates", CONSENT_TEMPLATE), "rb") as _f:
+    CONSENT_TEXT_HASH = hashlib.sha256(_f.read()).hexdigest()
+app.permanent_session_lifetime = timedelta(days=CONSENT_COOKIE_DAYS)
+app.config["SESSION_COOKIE_SAMESITE"] = "Lax"
 
 # async_mode: ローカル開発は threading、Render等の本番は gevent
 # (gunicorn の GeventWebSocketWorker と組み合わせる。render.yaml 参照)
@@ -191,6 +206,58 @@ def play():
     return render_template("index.html")
 
 
+@app.context_processor
+def _inject_consent():
+    """全テンプレートで規約の版と本文ファイルを使えるようにする。"""
+    return {"consent_version": CONSENT_VERSION,
+            "consent_template": CONSENT_TEMPLATE}
+
+
+@app.route("/join/<token>")
+def join_page(token):
+    """招待リンク。有効なら同意画面→合言葉入力へ。無効なら理由だけ表示する。"""
+    with _lock:
+        ok = _invite_lookup(token) is not None
+    return render_template(
+        "index.html",
+        invite_token=token if ok else "",
+        invite_error="" if ok else
+        "この招待リンクは無効か、期限が切れています。ホストに新しいリンクを発行してもらってください。")
+
+
+def consent_ok(consent_id):
+    return db.consent_valid(consent_id, CONSENT_VERSION)
+
+
+@app.route("/consent/status")
+def consent_status():
+    """Cookie に現行版の同意が残っていれば、その同意IDを返す (同意画面を省くため)。"""
+    cid = session.get("consent_id")
+    ok = session.get("consent_version") == CONSENT_VERSION and consent_ok(cid)
+    return jsonify({"consent_version": CONSENT_VERSION, "consented": bool(ok),
+                    "consent_id": cid if ok else None})
+
+
+@app.route("/consent", methods=["POST"])
+def consent():
+    """
+    同意を記録する。「18歳以上です」と「同意します」の両方が true でなければ 400。
+    表示していた規約の版が現行と違えば 400 (読み直してもらう)。
+    """
+    d = request.json or {}
+    if d.get("consent_version") != CONSENT_VERSION:
+        return jsonify({"error": "規約が更新されました。ページを読み込み直してください"}), 400
+    if d.get("age_confirmed") is not True or d.get("terms_agreed") is not True:
+        return jsonify({"error": "18歳以上であることの確認と、規約への同意の両方が必要です"}), 400
+    cid = secrets.token_urlsafe(16)
+    db.save_consent(cid, CONSENT_VERSION, CONSENT_TEXT_HASH,
+                    age_confirmed=True, terms_agreed=True)
+    session.permanent = True
+    session["consent_id"] = cid
+    session["consent_version"] = CONSENT_VERSION
+    return jsonify({"consent_id": cid})
+
+
 @app.route("/about")
 def about():
     """旧・紹介ページのURL互換。ランディングへ転送。"""
@@ -285,7 +352,7 @@ def judge():
         result = "human_win" if correct else "ai_win"
         excluded, excl_reason = _exclusion(session.get("history", []))
         db.save_game(
-            ng_dict_hash=NG.hash,
+            ng_dict_hash=NG.hash, reveal_mode=REVEAL_AS_READY,
             analysis_excluded=excluded, exclusion_reason=excl_reason,
             game_id=game_id, entry_type="single", player_count=2,
             ai_present=(answer == "ai"),
@@ -299,6 +366,7 @@ def judge():
             prompt_version=session.get("prompt_version"),
             delay_model_version=session.get("delay_model_version"),
             assignment_mode=session.get("assignment_mode"),
+            answers_visible=False,        # 変更4: 回答者は1人のみ (他の回答者なし)
         )
         db.save_player(game_id, HUMAN_KEY, role="human",
                        vote_target=OPPONENT_KEY, correct=correct)
@@ -617,7 +685,18 @@ def _on_join_quick(data=None):
 
 
 
-#  プライベートマッチ (合言葉制・1対1)
+#  プライベートマッチ (招待リンク + 合言葉 + 同意。1対1 / グループ共通の入口)
+#
+#  変更3の流れ:
+#    1. ホストが同意(初回のみ。Cookieで省略)→ 設定と合言葉を決めて部屋を作る
+#    2. サーバが招待トークン(secrets.token_urlsafe(16)・有効期限 INVITE_TTL_S)を発行し、
+#       ホストに /join/<token> を返す
+#    3. ゲストはリンクを開く → 同意画面(18歳以上 + 規約同意。Cookieで省略)
+#       → 合言葉を入力 → 待機 (グループ) / 即開始 (1対1)
+#    4. 期限は「リンクから合言葉を入れ終えるまで」。入った後は期限が切れても追い出さない
+#    5. ホストはいつでもリンクを再発行できる (古いリンクは無効になる)。
+#       待機中に抜けた人(充電切れ等)は新しいリンクで入り直せる。ゲーム中に戻ることはできない
+#    6. ゲーム開始時に、参加者全員の同意IDを consent_links に (ゲームID, プレイヤーID) と紐づけて残す
 #
 #  2つのモード (部屋を作るホストが選ぶ):
 #    - human   … 人間同士の対戦。役割(質問者/回答者)はランダム割当
@@ -636,6 +715,84 @@ def _on_join_quick(data=None):
 
 PRIVATE_ENTRY = "private"
 PRIVATE_SHUFFLE_AI_P = 0.5  # shuffleモードで回答者がAIになる確率
+
+INVITE_TTL_S = 600          # 招待リンクの有効期限 (10分)
+JOIN_MAX_PW_TRIES = 5       # 1つのリンクで合言葉を間違えられる回数 (接続ごと)
+
+_invites = {}       # token -> {pend, kind, mode, expires_at(time.time), revoked}
+_sid_consent = {}   # sid -> consent_id (部屋を作った/入った時点で検証済みのもの)
+_pw_tries = {}      # (sid, pend) -> 間違えた回数
+
+
+def _token_hash(token):
+    return hashlib.sha256(token.encode("utf-8")).hexdigest()
+
+
+def _new_pend_id():
+    return "pend_" + uuid.uuid4().hex[:10]
+
+
+def _pend_alive(pend):
+    """招待先の部屋がまだ参加を受け付けているか (開始前か)。"""
+    if pend in _pending_private:
+        return True
+    g = _pending_groups.get(pend)
+    return g is not None and not g["started"]
+
+
+def _issue_invite(pend, kind, mode):
+    """招待トークンを発行する。同じ部屋の古いトークンは無効にする (再発行)。"""
+    now = time.time()
+    for t in [t for t, i in _invites.items() if now > i["expires_at"] + 3600]:
+        _invites.pop(t, None)   # 期限から1時間たったものはメモリから消す (DBには残る)
+    for t, inv in _invites.items():
+        if inv["pend"] == pend and not inv["revoked"]:
+            inv["revoked"] = True
+            db.invite_revoke(_token_hash(t))
+    token = secrets.token_urlsafe(16)
+    expires_at = time.time() + INVITE_TTL_S
+    _invites[token] = {"pend": pend, "kind": kind, "mode": mode,
+                       "expires_at": expires_at, "revoked": False}
+    db.save_invite(_token_hash(token), kind, mode,
+                   datetime.fromtimestamp(expires_at, timezone.utc).isoformat())
+    return token
+
+
+def _invite_lookup(token):
+    """有効な招待なら dict、期限切れ・再発行済み・部屋が消えた等なら None。"""
+    inv = _invites.get(token or "")
+    if (inv is None or inv["revoked"] or time.time() >= inv["expires_at"]
+            or not _pend_alive(inv["pend"])):
+        return None
+    return inv
+
+
+def _emit_invite(pend, kind, mode):
+    token = _issue_invite(pend, kind, mode)
+    emit("invite_created", {"token": token, "path": "/join/" + token,
+                            "expires_in_s": INVITE_TTL_S})
+
+
+def _check_consent(data):
+    """Socketイベントに添えられた同意IDを検証し、OKなら consent_id を返す。"""
+    cid = (data or {}).get("consent_id")
+    if not consent_ok(cid):
+        emit("private_error", {"msg": "参加するには、18歳以上であることの確認と規約への同意が必要です",
+                               "need_consent": True})
+        return None
+    return cid
+
+
+def _link_consents(game_id, sid_to_player, host_sid, pend=None):
+    """ゲーム開始時: 参加者の同意IDを (ゲームID, プレイヤーID) と紐づけて残す。"""
+    for sid, player_id in sid_to_player.items():
+        cid = _sid_consent.get(sid)
+        if cid:
+            db.save_consent_link(cid, game_id, player_id,
+                                 "host" if sid == host_sid else "guest")
+    if pend:
+        db.invite_set_game([_token_hash(t) for t, inv in _invites.items()
+                            if inv["pend"] == pend], game_id)
 
 
 def _make_private_room(host_sid, guest_sid, mode):
@@ -681,61 +838,109 @@ def _make_private_room(host_sid, guest_sid, mode):
 
 @socketio.on("create_private")
 def _on_create_private(data):
-    """ホストが合言葉で部屋を作る。ゲストが来るまで待機。"""
+    """
+    ホストが1対1の部屋を作る。data: {password(合言葉), mode, consent_id}
+    招待リンクを返し、ゲストが来るまで待機。
+    """
     sid = request.sid
-    key = ((data or {}).get("key") or "").strip()
+    password = ((data or {}).get("password") or "").strip()
     mode = (data or {}).get("mode", "human")
-    if not key:
+    cid = _check_consent(data)
+    if not cid:
+        return
+    if not password:
         emit("private_error", {"msg": "合言葉を入力してください"})
         return
     if mode not in ("human", "shuffle"):
         emit("private_error", {"msg": "不正なモードです"})
         return
+    pend = _new_pend_id()
     with _lock:
-        if key in _pending_private:
-            emit("private_error",
-                 {"msg": "その合言葉は使用中です。別の合言葉にしてください"})
-            return
-        _pending_private[key] = {"sid": sid, "mode": mode,
-                                 "created_at": _now_mono()}
-    emit("private_created",
-         {"key": key, "msg": "合言葉を友達に伝えて、参加を待っています…"})
+        _sid_consent[sid] = cid
+        _pending_private[pend] = {"sid": sid, "mode": mode, "password": password,
+                                  "created_at": _now_mono()}
+        _emit_invite(pend, "private", mode)
 
 
 @socketio.on("join_private")
 def _on_join_private(data):
-    """ゲストが合言葉で部屋に入る。ホストが待っていればゲーム開始。"""
+    """
+    ゲストが招待リンクから入る。data: {token, password(合言葉), consent_id}
+    1対1ならその場でゲーム開始、グループならロビーで待機。
+    """
     sid = request.sid
-    key = ((data or {}).get("key") or "").strip()
-    if not key:
-        emit("private_error", {"msg": "合言葉を入力してください"})
+    token = (data or {}).get("token") or ""
+    password = ((data or {}).get("password") or "").strip()
+    cid = _check_consent(data)
+    if not cid:
         return
     with _lock:
-        # グループの合言葉が優先 (同名は作成時に弾いているので競合しない)
-        g = _pending_groups.get(key)
-        if g is not None and not g["started"]:
+        inv = _invite_lookup(token)
+        if inv is None:
+            emit("private_error",
+                 {"msg": "この招待リンクは無効か、期限が切れています。"
+                         "ホストに新しいリンクを発行してもらってください"})
+            return
+        pend = inv["pend"]
+        tries = _pw_tries.get((sid, pend), 0)
+        if tries >= JOIN_MAX_PW_TRIES:
+            emit("private_error",
+                 {"msg": "合言葉を間違えた回数が上限に達しました。ホストに確認してください"})
+            return
+        g = _pending_groups.get(pend)
+        entry = g if g is not None else _pending_private.get(pend)
+        if not hmac.compare_digest(password.encode("utf-8"),
+                                   entry["password"].encode("utf-8")):
+            _pw_tries[(sid, pend)] = tries + 1
+            emit("private_error", {"msg": "合言葉が違います", "retry": True})
+            return
+        host_sid = g["host_sid"] if g is not None else entry["sid"]
+        if sid == host_sid:
+            emit("private_error", {"msg": "自分が作った部屋には参加できません"})
+            return
+        if g is not None:
             if sid in g["members"]:
                 emit("private_error", {"msg": "すでに参加しています"})
                 return
+            if len(g["members"]) >= g["config"]["humans"]:
+                emit("private_error", {"msg": "この部屋は満員です"})
+                return
+            _sid_consent[sid] = cid
+            db.invite_used(_token_hash(token))
             g["members"].append(sid)
             full = len(g["members"]) >= g["config"]["humans"]
-            _broadcast_lobby(key)
+            _broadcast_lobby(pend)
             if full:
-                _start_group(key)
+                _start_group(pend)
             return
-        pending = _pending_private.pop(key, None)
-        if pending is None:
-            emit("private_error",
-                 {"msg": "その合言葉の部屋が見つかりません。"
-                         "ホストが先に部屋を作っているか確認してください"})
-            return
-        if pending["sid"] == sid:
-            # ホストが自分の部屋に参加しようとした場合は戻す
-            _pending_private[key] = pending
-            emit("private_error", {"msg": "自分が作った部屋には参加できません"})
-            return
+        _sid_consent[sid] = cid
+        db.invite_used(_token_hash(token))
+        pending = _pending_private.pop(pend)
         room_id = _make_private_room(pending["sid"], sid, pending["mode"])
+        room = _rooms[room_id]
+        players = {room["asker"]: ASKER_KEY}
+        if room["answerer"] is not None:
+            players[room["answerer"]] = ANSWERER_KEY
+        if room.get("spectator") is not None:
+            players[room["spectator"]] = "p_spectator"
+        _link_consents(room["game_id"], players, pending["sid"], pend)
     _notify_match(room_id)
+
+
+@socketio.on("reissue_invite")
+def _on_reissue_invite(data=None):
+    """ホストが招待リンクを再発行する (古いリンクは無効)。開始前のみ。"""
+    sid = request.sid
+    with _lock:
+        for pend, p in _pending_private.items():
+            if p["sid"] == sid:
+                _emit_invite(pend, "private", p["mode"])
+                return
+        for pend, g in _pending_groups.items():
+            if g["host_sid"] == sid and not g["started"]:
+                _emit_invite(pend, "group", g["config"]["game"])
+                return
+    emit("private_error", {"msg": "再発行できる部屋がありません"})
 
 
 @socketio.on("cancel_private")
@@ -792,6 +997,23 @@ GROUP_ENTRY = "private_group"
 GROUP_MAX_HUMANS = 6
 GROUP_MAX_AI = 3
 
+# --- 変更2: 回答の表示方法 (パネル戦のみ。ホストがルーム作成時に選ぶ) ---
+#   as_ready     … 書けた人から順に判定者へ表示 (従来。AIは遅延モデルで b1)
+#   timed_reveal … 制限時間の終了時刻に全員分を一斉表示。全員が出し終えても待つ
+#                  (AIの提出の速さが表示タイミングに漏れないようにするため)。
+#                  このモードでは遅延モデルを使わない。
+REVEAL_AS_READY = "as_ready"
+REVEAL_TIMED = "timed_reveal"
+REVEAL_CHAT = "chat_round"           # チャット戦 (ラウンド締切で公開。従来どおり)
+TURN_TIME_LIMIT = 60                  # 一斉表示の制限時間(秒)の初期値
+TURN_TIME_LIMIT_CHOICES_S = (30, 45, 60, 90, 120, 180)
+# AIにも人間と同じ「（時間切れ）」を起こす確率。仮の値。
+# 人間の実測の時間切れ率に合わせて更新すること (games.p_ai_timeout に記録される)。
+P_AI_TIMEOUT = 0.05
+
+# パネル戦の一斉表示まわりの状態遷移用 (質問・回答・締切タイマー・AIタスクが並行して触る)
+_group_lock = threading.RLock()
+
 PERSONA_CARDS = [
     "関西弁のおばちゃん", "中二病の高校生", "丁寧すぎる執事",
     "語尾が「にゃ」になる猫", "昭和の頑固親父", "ポエムを語りがちな詩人",
@@ -818,7 +1040,10 @@ def _on_create_group(data):
     """
     sid = request.sid
     d = data or {}
-    key = (d.get("key") or "").strip()
+    password = (d.get("password") or "").strip()
+    cid = _check_consent(d)
+    if not cid:
+        return
     game = d.get("game", "panel")
     try:
         humans = int(d.get("humans", 2))
@@ -828,14 +1053,27 @@ def _on_create_group(data):
         rounds = int(d.get("rounds", CHAT_ROUND_CHOICES[1]))
         deadline_s = int(d.get("deadline_s", CHAT_DEADLINE_CHOICES_S[1]))
         char_limit = int(d.get("char_limit", CHAT_CHAR_LIMIT_CHOICES[2]))
+        turn_time_limit = int(d.get("turn_time_limit", TURN_TIME_LIMIT))
     except (TypeError, ValueError):
         emit("private_error", {"msg": "人数の指定が不正です"})
         return
     roleplay = bool(d.get("roleplay", False))
     topic_source = d.get("topic_source", "fixed")
+    reveal_mode = d.get("reveal_mode", REVEAL_AS_READY)
+    # 変更4: 回答者が他の回答者の過去ターンの回答を見られるか (パネル戦でホストが選ぶ)。
+    # チャット戦は形式上全員の投稿が公開されるので常に見える
+    answers_visible = (d.get("answers_visible") is True) if game == "panel" else True
     if game not in ("panel", "chat"):
         emit("private_error", {"msg": "不正なゲーム形式です"})
         return
+    if game == "panel":
+        if (reveal_mode not in (REVEAL_AS_READY, REVEAL_TIMED)
+                or (reveal_mode == REVEAL_TIMED
+                    and turn_time_limit not in TURN_TIME_LIMIT_CHOICES_S)):
+            emit("private_error", {"msg": "表示方法の設定が不正です"})
+            return
+    else:
+        reveal_mode = REVEAL_CHAT
     if game == "chat":
         roleplay = False  # 配役はパネル形式のみ
         if (rounds not in CHAT_ROUND_CHOICES
@@ -844,7 +1082,7 @@ def _on_create_group(data):
                 or topic_source not in ("fixed", "submitted")):
             emit("private_error", {"msg": "チャットの設定が不正です"})
             return
-    if not key:
+    if not password:
         emit("private_error", {"msg": "合言葉を入力してください"})
         return
     if not (2 <= humans <= GROUP_MAX_HUMANS):
@@ -863,20 +1101,26 @@ def _on_create_group(data):
     if not (0 <= haa <= humans - 1):
         emit("private_error", {"msg": "AIのふり役が人間の回答者数を超えています"})
         return
+    key = _new_pend_id()   # 部屋の内部ID (合言葉は部屋ごとの password。重複してよい)
     with _lock:
-        if key in _pending_private or key in _pending_groups:
-            emit("private_error", {"msg": "その合言葉は使用中です"})
-            return
+        _sid_consent[sid] = cid
         _pending_groups[key] = {
             "host_sid": sid, "members": [sid], "started": False,
+            "password": password,
             "config": {"game": game, "humans": humans, "ai_count": ai_count,
                        "human_as_ai": haa, "roleplay": roleplay,
                        "level": level, "rounds": rounds,
                        "deadline_s": deadline_s, "char_limit": char_limit,
-                       "topic_source": topic_source},
+                       "topic_source": topic_source,
+                       "reveal_mode": reveal_mode,
+                       "answers_visible": answers_visible,
+                       "turn_time_limit": (turn_time_limit
+                                           if reveal_mode == REVEAL_TIMED
+                                           else None)},
         }
-    emit("group_lobby", {"key": key, "joined": 1, "needed": humans,
-                         "is_host": True})
+        emit("group_lobby", {"key": key, "joined": 1, "needed": humans,
+                             "is_host": True})
+        _emit_invite(key, "group", game)
 
 
 def _broadcast_lobby(key):
@@ -898,7 +1142,7 @@ def _start_group(key):
         return
     g["started"] = True
     if g["config"].get("game") == "chat":
-        _start_chat(g)
+        _start_chat(g, key)
         return
     cfg = g["config"]
     members = list(g["members"])
@@ -926,6 +1170,7 @@ def _start_group(key):
 
     room_id = "room_" + uuid.uuid4().hex[:8]
     has_ai = cfg["ai_count"] > 0
+    timed = cfg["reveal_mode"] == REVEAL_TIMED
     _rooms[room_id] = {
         "game_id": "game_" + uuid.uuid4().hex[:12],
         "group": True,
@@ -943,18 +1188,34 @@ def _start_group(key):
                            if cfg["roleplay"] else
                            ai_backend.GROUP_LEVEL_VERSIONS[cfg["level"] - 1]
                            ) if has_ai else None,
+        # 一斉表示では遅延モデルを使わない
         "delay_model_version": (delay_model.DELAY_MODEL_VERSION
-                                if has_ai else None),
+                                if has_ai and not timed else None),
+        # 変更2: 表示方法。設定値はゲーム開始時に固定して記録する (D8)
+        "reveal_mode": cfg["reveal_mode"],
+        "turn_time_limit": cfg["turn_time_limit"],
+        "p_ai_timeout": P_AI_TIMEOUT if timed and has_ai else None,
+        "turn_answers": {},      # (一斉表示) 今ターンの提出 alias -> ログ項目
+        "closed_turn": 0,        # (一斉表示) 締め切り済みの最終ターン
+        # 変更4: 回答者に他の回答者の(締め切った)ターンの回答を見せるか
+        "answers_visible": cfg["answers_visible"],
     }
     _sid_room[judge] = room_id
     for p in panel:
         if p["sid"] is not None:
             _sid_room[p["sid"]] = room_id
+    players = {judge: "p_judge"}
+    players.update({p["sid"]: "p_" + p["alias"] for p in panel
+                    if p["sid"] is not None})
+    _link_consents(_rooms[room_id]["game_id"], players, g["host_sid"], key)
 
     # 通知: 判定者にはパネルの匿名一覧、回答者には自分の役どころだけ
+    reveal_info = {"reveal_mode": cfg["reveal_mode"],
+                   "turn_time_limit": cfg["turn_time_limit"],
+                   "answers_visible": cfg["answers_visible"]}
     socketio.emit("group_started",
                   {"role": "judge", "max_turns": MAX_TURNS,
-                   "aliases": [p["alias"] for p in panel]},
+                   "aliases": [p["alias"] for p in panel], **reveal_info},
                   to=judge)
     for p in panel:
         if p["sid"] is None:
@@ -963,7 +1224,7 @@ def _start_group(key):
                       {"role": "answerer", "max_turns": MAX_TURNS,
                        "alias": p["alias"],
                        "act_as_ai": p["kind"] == "human_as_ai",
-                       "persona": p["persona"]},
+                       "persona": p["persona"], **reveal_info},
                       to=p["sid"])
 
 
@@ -987,24 +1248,45 @@ def _on_start_group(data):
     _start_group(key)
 
 
-def _group_ai_task(room_id, panel_index):
-    """グループ戦のAIパネリスト1体ぶんの回答生成 (b1遅延つき)。"""
+def _group_ai_task(room_id, panel_index, turn):
+    """
+    グループ戦のAIパネリスト1体ぶんの回答生成。
+      as_ready     … b1遅延を入れてから判定者へ
+      timed_reveal … 遅延なしで提出しておく (表示は締切時に一斉)。
+                     確率 p_ai_timeout で「（時間切れ）」にする。抽選はAPIを呼ぶ前に行い、
+                     当たったら呼ばない (結果は同じで、呼び出しが無駄にならない)
+    """
     room = _group_room(room_id)
     if not room:
         return
     p = room["panel"][panel_index]
+    timed = room["reveal_mode"] == REVEAL_TIMED
+    if timed and random.random() < room["p_ai_timeout"]:
+        _group_submit_timed(room_id, turn, p["alias"], None, None, forced=True)
+        return
     # 質問と「このAI自身の」過去回答を交互に並べる。
     # 質問だけを積むと未回答に見えて過去の質問にまでまとめて答えてしまうため、
     # 各質問に自分の回答を対にして渡す。他のパネリストの回答はこのAIには
     # 見えていない前提なので含めない。
+    # 自分が時間切れだったターンは、質問ごと渡さない
+    # (「（時間切れ）」を自分の発言として学ばせないため)。
+    skip = {e["turn"] for e in room["log"]
+            if e["kind"] == "answer" and e["alias"] == p["alias"]
+            and e.get("timed_out")}
     history = []
     for e in room["log"]:
+        if e["turn"] in skip:
+            continue
         if e["kind"] == "question":
             history.append({"role": "questioner", "text": e["text"]})
         elif e["kind"] == "answer" and e["alias"] == p["alias"]:
             history.append({"role": "ai", "text": e["text"]})
     reply, gen_err = _ai_reply(history, room["prompt_version"],
                                persona=p["persona"])
+    if timed:
+        _group_submit_timed(room_id, turn, p["alias"], reply, None,
+                            generation_error=gen_err)
+        return
     delay_s = _reply_delay_s(reply, gen_err)
     socketio.sleep(delay_s)
     room = _group_room(room_id)
@@ -1042,6 +1324,96 @@ def _group_receive_answer(room_id, alias, text,
                       {"turn": room["turn"], "max_turns": MAX_TURNS,
                        "can_judge": can_judge},
                       to=room["judge"])
+        _group_share_answers(room, room["turn"])
+
+
+def _group_share_answers(room, turn):
+    """
+    変更4: ターンが締まった後に、回答者へ「他の回答者の」そのターンの回答を送る。
+    answers_visible が偽なら何も送らない (回答者に他人の回答が届く経路はこれだけ)。
+    自分の回答は含めない。締まる前のターンの回答は決して送らない。
+    """
+    if not room.get("answers_visible"):
+        return
+    answers = [{"alias": e["alias"], "text": e["text"]} for e in room["log"]
+               if e["kind"] == "answer" and e["turn"] == turn]
+    for p in room["panel"]:
+        if p["sid"] is None or p["left"]:
+            continue
+        others = [a for a in answers if a["alias"] != p["alias"]]
+        socketio.emit("group_peer_answers", {"turn": turn, "answers": others},
+                      to=p["sid"])
+
+
+def _group_submit_timed(room_id, turn, alias, text, compose_time_ms,
+                        generation_error=None, forced=False):
+    """
+    (一斉表示) 回答を締切まで預かる。判定者には何も送らない
+    (途中の「何人回答済み」も、AIの速さが漏れるので出さない)。
+    締切後・別ターン・提出済みなら受け付けず False。
+    """
+    with _group_lock:
+        room = _group_room(room_id)
+        if (not room or room["turn"] != turn or room["closed_turn"] >= turn
+                or alias not in room["pending"]):
+            return False
+        room["pending"].discard(alias)
+        timed_out = forced or generation_error == ai_backend.GEN_SAFETY_BLOCK
+        room["turn_answers"][alias] = {
+            "kind": "answer", "turn": turn, "alias": alias,
+            "text": TIMEOUT_TEXT if timed_out else text,
+            "compose_time_ms": compose_time_ms,
+            "displayed_delay_ms": None,      # 一斉表示では遅延を挿入しない
+            "generation_error": generation_error,
+            "timed_out": 1 if timed_out else 0,
+            "timeout_forced": 1 if forced else 0,
+        }
+        return True
+
+
+def _group_timer(room_id, turn, wait_s):
+    socketio.sleep(wait_s)
+    _group_close_turn(room_id, turn)
+
+
+def _group_close_turn(room_id, turn):
+    """
+    (一斉表示) 制限時間の終了時刻に全員分を一斉に判定者へ出す。
+    全員が出し終えていても、この時刻までは出さない。未提出は「（時間切れ）」。
+    書きかけの文面は扱わない (パネル戦には下書きの仕組みがない)。
+    """
+    with _group_lock:
+        room = _group_room(room_id)
+        if not room or room["turn"] != turn or room["closed_turn"] >= turn:
+            return
+        room["closed_turn"] = turn
+        out = []
+        for p in room["panel"]:
+            if p["left"] and p["sid"] is not None:
+                continue
+            e = room["turn_answers"].get(p["alias"]) or {
+                "kind": "answer", "turn": turn, "alias": p["alias"],
+                "text": TIMEOUT_TEXT, "compose_time_ms": None,
+                "displayed_delay_ms": None, "generation_error": None,
+                "timed_out": 1, "timeout_forced": 0}
+            room["log"].append(e)
+            out.append({"alias": p["alias"], "text": e["text"]})
+            if p["sid"] is not None:
+                socketio.emit("group_turn_closed",
+                              {"turn": turn, "timed_out": bool(e["timed_out"])},
+                              to=p["sid"])
+        room["pending"] = set()
+        room["turn_answers"] = {}
+        can_judge = turn >= MAX_TURNS
+        socketio.emit("group_reveal",
+                      {"turn": turn, "answers": out, "max_turns": MAX_TURNS,
+                       "can_judge": can_judge},
+                      to=room["judge"])
+        socketio.emit("group_turn_complete",
+                      {"turn": turn, "max_turns": MAX_TURNS,
+                       "can_judge": can_judge},
+                      to=room["judge"])
+        _group_share_answers(room, turn)
 
 
 @socketio.on("submit_group_question")
@@ -1052,32 +1424,44 @@ def _on_group_question(data):
     room = _group_room(room_id)
     if not room or sid != room["judge"]:
         return
-    if room["pending"] or room["turn"] >= MAX_TURNS:
-        return  # 前ターン未完 or 上限
-    text = ((data or {}).get("text") or "").strip()
-    if not text:
-        return
-    rej = _screen_input(room["game_id"], room["turn"] + 1, text,
-                        "question", identity_check=True)
-    if rej:
-        _emit_rejection(rej)
-        return
-    room["turn"] += 1
-    room["log"].append({"kind": "question", "turn": room["turn"],
-                        "alias": None, "text": text,
-                        "compose_time_ms": (data or {}).get("compose_time_ms"),
-                        "displayed_delay_ms": None})
-    room["pending"] = {p["alias"] for p in room["panel"] if not p["left"]}
+    timed = room["reveal_mode"] == REVEAL_TIMED
+    with _group_lock:
+        if room["pending"] or room["turn"] >= MAX_TURNS:
+            return  # 前ターン未完 or 上限
+        if timed and room["closed_turn"] < room["turn"]:
+            return  # 一斉表示: 締切前は全員回答済みでも次へ進めない
+        text = ((data or {}).get("text") or "").strip()
+        if not text:
+            return
+        rej = _screen_input(room["game_id"], room["turn"] + 1, text,
+                            "question", identity_check=True)
+        if rej:
+            _emit_rejection(rej)
+            return
+        room["turn"] += 1
+        turn = room["turn"]
+        room["log"].append({"kind": "question", "turn": turn,
+                            "alias": None, "text": text,
+                            "compose_time_ms": (data or {}).get("compose_time_ms"),
+                            "displayed_delay_ms": None})
+        room["pending"] = {p["alias"] for p in room["panel"] if not p["left"]}
+        room["turn_answers"] = {}
+    q_payload = {"text": text, "turn": turn, "max_turns": MAX_TURNS}
+    if timed:
+        limit = room["turn_time_limit"]
+        q_payload["deadline_ms"] = limit * 1000
+        # 締切タイマーは質問を受け付けた時点から (判定者・回答者に同じ残り時間を見せる)
+        socketio.start_background_task(_group_timer, room_id, turn, limit)
+        socketio.emit("group_question_sent",
+                      {"turn": turn, "deadline_ms": limit * 1000},
+                      to=room["judge"])
     for i, p in enumerate(room["panel"]):
         if p["left"]:
             continue
         if p["sid"] is None:
-            socketio.start_background_task(_group_ai_task, room_id, i)
+            socketio.start_background_task(_group_ai_task, room_id, i, turn)
         else:
-            socketio.emit("group_question",
-                          {"text": text, "turn": room["turn"],
-                           "max_turns": MAX_TURNS},
-                          to=p["sid"])
+            socketio.emit("group_question", q_payload, to=p["sid"])
 
 
 @socketio.on("submit_group_answer")
@@ -1089,7 +1473,14 @@ def _on_group_answer(data):
     if not room:
         return
     me = next((p for p in room["panel"] if p["sid"] == sid), None)
-    if me is None or me["alias"] not in room["pending"]:
+    if me is None:
+        return
+    timed = room["reveal_mode"] == REVEAL_TIMED
+    if timed and room["turn"] >= 1 and room["closed_turn"] >= room["turn"]:
+        # 締切後に届いた回答は受け付けない (表示もしない)
+        emit("group_answer_late", {"msg": "時間切れでした。この回答は送信されませんでした。"})
+        return
+    if me["alias"] not in room["pending"]:
         return
     text = ((data or {}).get("text") or "").strip()
     if not text:
@@ -1098,6 +1489,15 @@ def _on_group_answer(data):
                         "answer", identity_check=False)
     if rej:
         _emit_rejection(rej)
+        return
+    if timed:
+        ok = _group_submit_timed(room_id, room["turn"], me["alias"], text,
+                                 (data or {}).get("compose_time_ms"))
+        if ok:
+            emit("group_answer_accepted", {"turn": room["turn"]})
+        else:
+            emit("group_answer_late",
+                 {"msg": "時間切れでした。この回答は送信されませんでした。"})
         return
     _group_receive_answer(room_id, me["alias"], text,
                           compose_time_ms=(data or {}).get("compose_time_ms"),
@@ -1124,6 +1524,10 @@ def _save_group_game(room, labels, n_correct, n_total):
         prompt_version=room["prompt_version"],
         delay_model_version=room["delay_model_version"],
         assignment_mode="private_group",
+        reveal_mode=room["reveal_mode"],
+        turn_time_limit=room["turn_time_limit"],
+        p_ai_timeout=room["p_ai_timeout"],
+        answers_visible=room["answers_visible"],   # 変更4: ホストの選択
     )
     db.save_player(game_id, "p_judge", role="human",
                    vote_target=None, correct=None, alias="判定者")
@@ -1149,7 +1553,9 @@ def _save_group_game(room, labels, n_correct, n_total):
                 e["text"], reply_to=qid_by_turn.get(e["turn"]),
                 compose_time_ms=e["compose_time_ms"],
                 displayed_delay_ms=e["displayed_delay_ms"],
-                generation_error=e.get("generation_error"))
+                generation_error=e.get("generation_error"),
+                timed_out=e.get("timed_out"),
+                timeout_forced=e.get("timeout_forced"))
     room["saved"] = True
 
 
@@ -1163,6 +1569,9 @@ def _on_group_judgement(data):
         return
     if room["turn"] < 1:
         return
+    if (room["reveal_mode"] == REVEAL_TIMED
+            and room["closed_turn"] < room["turn"]):
+        return  # 一斉表示: 最後のターンの締切前は判定できない
     labels = (data or {}).get("labels") or {}
     reveal = []
     n_correct = 0
@@ -1297,7 +1706,7 @@ def _human_cps():
     return rates[len(rates) // 2], f"db_median_n{len(rates)}"
 
 
-def _start_chat(g):
+def _start_chat(g, pend=None):
     """ロビーが揃ったらチャット戦を構成して開始する (_start_group から呼ばれる)。"""
     cfg = dict(g["config"])
     members = list(g["members"])
@@ -1343,6 +1752,10 @@ def _start_chat(g):
     for p in people:
         if p["sid"] is not None:
             _sid_room[p["sid"]] = room_id
+    _link_consents(_rooms[room_id]["game_id"],
+                   {p["sid"]: "p_" + p["alias"] for p in people
+                    if p["sid"] is not None},
+                   g["host_sid"], pend)
 
     aliases = [p["alias"] for p in people]
     for p in people:
@@ -1716,7 +2129,8 @@ def _save_chat_game(room):
             n_correct += int((label == "ai") == (kind_of[a] == "ai"))
     excluded, excl_reason = _exclusion(room["log"])
     db.save_game(
-        ng_dict_hash=NG.hash,
+        ng_dict_hash=NG.hash, reveal_mode=REVEAL_CHAT,
+        turn_time_limit=room["config"]["deadline_s"],
         analysis_excluded=excluded, exclusion_reason=excl_reason,
         game_id=game_id, entry_type=CHAT_ENTRY,
         player_count=len(room["people"]),
@@ -1730,6 +2144,7 @@ def _save_chat_game(room):
         delay_model_version=None,     # 一斉公開のため遅延モデルは使わない
         assignment_mode=CHAT_ENTRY,
         game_config=json.dumps(room["config"], ensure_ascii=False),
+        answers_visible=True,         # 変更4: チャットは全員の投稿が公開される
     )
     for p in room["people"]:
         db.save_player(game_id, "p_" + p["alias"], role=p["kind"],
@@ -1885,7 +2300,7 @@ def _save_online_game(room, guess, correct):
     result = "human_correct" if correct else "human_wrong"
     excluded, excl_reason = _exclusion(room["history"])
     db.save_game(
-        ng_dict_hash=NG.hash,
+        ng_dict_hash=NG.hash, reveal_mode=REVEAL_AS_READY,
         analysis_excluded=excluded, exclusion_reason=excl_reason,
         game_id=game_id, entry_type=room.get("entry_type", QUICK_ENTRY),
         player_count=2,
@@ -1899,6 +2314,7 @@ def _save_online_game(room, guess, correct):
         prompt_version=room["prompt_version"],
         delay_model_version=room["delay_model_version"],
         assignment_mode=room["assignment_mode"],
+        answers_visible=False,        # 変更4: 1対1/クイックは常に非表示
     )
     db.save_player(game_id, ASKER_KEY, role="human",
                    vote_target=ANSWERER_KEY, correct=correct)
@@ -1951,6 +2367,9 @@ def _on_disconnect(*args):
     """切断時のクリーンアップ。待機列/保留部屋/部屋から除去し、相手に通知する。"""
     sid = request.sid
     with _lock:
+        _sid_consent.pop(sid, None)
+        for k in [k for k in _pw_tries if k[0] == sid]:
+            _pw_tries.pop(k, None)
         _waiting[:] = [e for e in _waiting if e["sid"] != sid]
         for key, pending in list(_pending_private.items()):
             if pending["sid"] == sid:
@@ -1985,7 +2404,9 @@ def _on_disconnect(*args):
                     if p["sid"] == sid:
                         p["left"] = True
                         room["pending"].discard(p["alias"])
-                if room["pending"] == set() and room["turn"] >= 1:
+                # 一斉表示では締切タイマーがターンを締めるので、ここでは何もしない
+                if (room["reveal_mode"] != REVEAL_TIMED
+                        and room["pending"] == set() and room["turn"] >= 1):
                     socketio.emit("group_turn_complete",
                                   {"turn": room["turn"],
                                    "max_turns": MAX_TURNS,
